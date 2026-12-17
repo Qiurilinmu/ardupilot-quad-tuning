@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Flight logs & private drone telemetry (never commit large/private logs)
+*.bin
+*.BIN
+*.log
+*.tlog
+*.bag
+*.param
+*.parm
+*.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
