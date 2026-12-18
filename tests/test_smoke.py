@@ -214,13 +214,70 @@ class TestArduPilotQuadTuningSkill(unittest.TestCase):
             self.assertIn("WOBBLE", mods)
             self.assertIn("LOITER", mods)
 
-            # CLI --compare smoke test
+            # CLI --compare smoke test (both PARAM DIFF and METRIC A/B COMPARISON)
             proc = subprocess.run(
                 [sys.executable, os.path.join(SCRIPTS_DIR, "diagnose_bin.py"), b2, "--compare", b1],
                 capture_output=True, text=True, check=True,
             )
             self.assertIn("VISO_DELAY_MS: 60.0 -> 40.0", proc.stdout)
             self.assertIn("LOIT_SPEED_MS: 0.5 -> 1.5", proc.stdout)
+            self.assertIn("METRIC A/B COMPARISON", proc.stdout)
+            self.assertIn("Att Pitch Err RMS", proc.stdout)
+            self.assertIn("Notch Rec", proc.stdout)
+
+    def test_manual_mode_no_outer_wobble_false_positive_and_inner_roll_detect(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "manual.bin")
+            w = BinWriter()
+            w.define("PARM", "QZf", "TimeUS,Name,Value")
+            w.define("MSG", "QZ", "TimeUS,Message")
+            w.define("MODE", "QBB", "TimeUS,Mode,ModeNum")
+            w.define("RCOU", "QHHHH", "TimeUS,C1,C2,C3,C4")
+            w.define("RCIN", "QHHHH", "TimeUS,C1,C2,C3,C4")
+            w.define("CTUN", "Qffff", "TimeUS,ThO,ThH,BAlt,SAlt")
+            w.define("BAT", "QBff", "TimeUS,Inst,Volt,Curr")
+            w.define("ATT", "Qcccccc", "TimeUS,DesRoll,Roll,DesPitch,Pitch,DesYaw,Yaw")
+            w.define("PSCD", "Qffff", "TimeUS,TPD,PD,TVD,VD")
+            w.define("RFND", "QfB", "TimeUS,Dist,Stat")
+
+            w.write("MSG", 1000, "ArduCopter V4.7.0 (manual-test)")
+            for k, v in {
+                "SERVO1_FUNCTION": 33.0, "SERVO2_FUNCTION": 34.0,
+                "SERVO3_FUNCTION": 35.0, "SERVO4_FUNCTION": 36.0,
+                "EK3_SRC1_POSZ": 1.0, "EK3_RNG_USE_HGT": -1.0,
+                "BATT_FS_LOW_ACT": 0.0, "BATT_FS_CRT_ACT": 0.0,
+                "MOT_BAT_VOLT_MAX": 0.0,
+            }.items():
+                w.write("PARM", 1000, k, v)
+            w.write("MODE", 1_000_000, 2, 2)  # ALT_HOLD (manual attitude)
+
+            # Two distinct flights separated by 6s ground pause (flight#1: 5s, flight#2: 15s)
+            for t_start, steps in ((5.0, 100), (18.0, 300)):
+                for step in range(steps):
+                    t = t_start + step * 0.05
+                    tus = int(t * 1e6)
+                    w.write("RCOU", tus, 1550, 1560, 1545, 1555)
+                    w.write("RCIN", tus, 1500, 1500, 1500, 1500)
+                    # Baro fluctuates wildly vs stable rangefinder
+                    w.write("CTUN", tus, 0.45, 0.45, 0.5 + 0.9 * math.sin(2 * math.pi * 0.2 * t), 0.8)
+                    w.write("BAT", tus, 0, 11.4, 8.5)
+                    # Pilot 0.7 Hz stick roll + inner-loop 3.5 Hz roll oscillation in Err
+                    des_r = 2.0 * math.sin(2 * math.pi * 0.7 * t)
+                    act_r = des_r - 0.9 * math.sin(2 * math.pi * 3.5 * t)
+                    w.write("ATT", tus, int(des_r * 100), int(act_r * 100), 0, 0, 0, 0)
+                    w.write("PSCD", tus, -0.8, -0.8 + 0.09 * math.sin(2 * math.pi * 0.3 * t), 0.0, 0.0)
+                    w.write("RFND", tus, 0.8, 4)
+            w.save(p)
+
+            rep = diagnose_bin.diagnose(p)
+            # Multi-flight segmentation should find 2 flights and pick the longer flight#2
+            self.assertEqual(len(rep["flights"]), 2)
+            self.assertGreater(rep["airborne"]["dur"], 12.0)
+            msgs = [f["message"] for f in rep["findings"]]
+            self.assertFalse(any("Outer-loop" in m for m in msgs), f"Unexpected outer-loop wobble in manual mode: {msgs}")
+            self.assertTrue(any("Inner-loop Roll oscillation" in m for m in msgs), f"Missing inner-loop Roll detection: {msgs}")
+            self.assertTrue(any("Healthy RangeFinder" in m for m in msgs), f"Missing unused RFND finding: {msgs}")
+            self.assertTrue(any("Battery failsafe actions are both disabled" in m for m in msgs), f"Missing battery FS finding: {msgs}")
 
     def test_audit_param_46_and_47_schemas(self):
         with tempfile.TemporaryDirectory() as td:

@@ -175,23 +175,35 @@ def fft_radix2(x):
 
 
 def top_freqs_uniform(vals, fs, fmin=0.2, fmax=None, topk=5, min_sep=0.2):
+    """Welch 50%-overlap averaged FFT for uniform-sampled series."""
     n_raw = len(vals)
     if n_raw < 32 or fs <= 0:
         return []
     N = 1
-    while N * 2 <= n_raw and N * 2 <= 2048:
+    while N * 2 <= n_raw and N * 2 <= 1024:
         N *= 2
-    seg = vals[:N]
-    m = mean(seg)
+    if N < 32:
+        return []
     win = [0.5 * (1.0 - math.cos(2 * math.pi * k / (N - 1))) for k in range(N)]
     sw = sum(win)
-    F = fft_radix2([complex((seg[k] - m) * win[k], 0.0) for k in range(N)])
+    step = max(1, N // 2)
+    starts = list(range(0, n_raw - N + 1, step))
+    if not starts:
+        starts = [0]
+    acc_mag = [0.0] * (N // 2)
+    for s0 in starts:
+        seg = vals[s0:s0 + N]
+        m = mean(seg)
+        F = fft_radix2([complex((seg[k] - m) * win[k], 0.0) for k in range(N)])
+        for k in range(1, N // 2):
+            acc_mag[k] += 2.0 * abs(F[k]) / sw
+    n_seg = len(starts)
     fhi = fmax if fmax is not None else fs * 0.49
     mags = []
     for k in range(1, N // 2):
         fr = k * fs / N
         if fmin <= fr <= fhi:
-            mags.append((2.0 * abs(F[k]) / sw, fr))
+            mags.append((acc_mag[k] / n_seg, fr))
     mags.sort(reverse=True)
     peaks = []
     for amp, fr in mags:
@@ -213,17 +225,12 @@ def top_freqs_resample(ts, vals, fmin=0.25, fmax=None, topk=4):
     t0, t1 = ts[0], ts[-1]
     if t1 <= t0:
         return []
-    n_raw = int((t1 - t0) * fs)
-    N = 1
-    while N * 2 <= n_raw and N * 2 <= 1024:
-        N *= 2
-    if N < 32:
-        return []
-    dt = (t1 - t0) / N
+    n_total = max(32, min(8192, int((t1 - t0) * fs)))
+    dt = (t1 - t0) / n_total
     fs_u = 1.0 / dt
     res = []
     j = 0
-    for k in range(N):
+    for k in range(n_total):
         tk = t0 + k * dt
         while j < len(ts) - 2 and ts[j + 1] < tk:
             j += 1
@@ -281,26 +288,54 @@ def detect_motor_channels(params, rcou):
     return active[:8]
 
 
-def detect_airborne(d, motor_chs, manual_win=None):
-    if manual_win is not None:
-        return manual_win[0], manual_win[1]
-    # Try motor channels first
+def detect_airborne_segments(d, motor_chs, params=None, gap_s=3.0, min_dur_s=3.0):
+    """Split airborne timestamps into distinct flight segments (handles multi-takeoff logs)."""
+    pwm_min = params.get("MOT_PWM_MIN", 1000.0) if params else 1000.0
+    pwm_max = params.get("MOT_PWM_MAX", 2000.0) if params else 2000.0
+    if pwm_max <= pwm_min or pwm_min <= 0:
+        pwm_min, pwm_max = 1000.0, 2000.0
+    span = pwm_max - pwm_min
+    thr_all = pwm_min + 0.18 * span
+    thr_avg = pwm_min + 0.23 * span
+
+    air = []
     if motor_chs and d["RCOU"]:
-        # Estimate idle/min PWM
         air = [
             r["TimeUS"] * 1e-6
             for r in d["RCOU"]
-            if all(r.get(c, 0) > 1180 for c in motor_chs)
-            and mean([r.get(c, 0) for c in motor_chs]) > 1230
+            if all(r.get(c, 0) > thr_all for c in motor_chs)
+            and mean([r.get(c, 0) for c in motor_chs]) > thr_avg
         ]
-        if len(air) >= 10:
-            return air[0], air[-1]
-    # Fallback to CTUN ThO
-    if d["CTUN"]:
+    if len(air) < 10 and d["CTUN"]:
         air = [r["TimeUS"] * 1e-6 for r in d["CTUN"] if r.get("ThO", 0) > 0.14]
-        if len(air) >= 10:
-            return air[0], air[-1]
-    return None, None
+    if len(air) < 10:
+        return []
+
+    segs = []
+    s0 = air[0]
+    prev = air[0]
+    for t in air[1:]:
+        if t - prev >= gap_s:
+            if prev - s0 >= min_dur_s:
+                segs.append((round(s0, 2), round(prev, 2), round(prev - s0, 2)))
+            s0 = t
+        prev = t
+    if prev - s0 >= min_dur_s:
+        segs.append((round(s0, 2), round(prev, 2), round(prev - s0, 2)))
+    return segs
+
+
+def detect_airborne(d, motor_chs, manual_win=None, params=None, flight_idx=None):
+    if manual_win is not None:
+        return manual_win[0], manual_win[1], [(round(manual_win[0], 2), round(manual_win[1], 2), round(manual_win[1] - manual_win[0], 2))]
+    segs = detect_airborne_segments(d, motor_chs, params=params)
+    if not segs:
+        return None, None, []
+    if flight_idx is not None and 1 <= flight_idx <= len(segs):
+        chosen = segs[flight_idx - 1]
+    else:
+        chosen = max(segs, key=lambda x: x[2])
+    return chosen[0], chosen[1], segs
 
 
 def analyze_batch_fft(d, t0, t1):
@@ -378,7 +413,7 @@ def analyze_batch_fft(d, t0, t1):
 
 # ---------- Main diagnostic routine ----------
 
-def diagnose(path, manual_win=None):
+def diagnose(path, manual_win=None, flight_idx=None):
     params, d = parse_bin(path, WANT_DEFAULT)
     rep = {
         "file": os.path.basename(path),
@@ -394,7 +429,8 @@ def diagnose(path, manual_win=None):
     rep["firmware"] = fw_msgs[0] if fw_msgs else "Unknown"
     motor_chs = detect_motor_channels(params, d["RCOU"])
     rep["motor_channels"] = motor_chs
-    t0, t1 = detect_airborne(d, motor_chs, manual_win)
+    t0, t1, flights = detect_airborne(d, motor_chs, manual_win, params=params, flight_idx=flight_idx)
+    rep["flights"] = [{"flight": idx + 1, "t0": s[0], "t1": s[1], "dur": s[2]} for idx, s in enumerate(flights)]
     rep["airborne"] = {"t0": round(t0, 2), "t1": round(t1, 2), "dur": round(t1 - t0, 2)} if t0 is not None else None
 
     modes = []
@@ -429,22 +465,27 @@ def diagnose(path, manual_win=None):
 
     # 1. Motors, Throttle, Battery, CG Trim
     rcou_a = [r for r in d["RCOU"] if t_in0 <= r["TimeUS"] * 1e-6 <= t_in1]
+    pwm_min = params.get("MOT_PWM_MIN", 1000.0)
+    pwm_max = params.get("MOT_PWM_MAX", 2000.0)
+    if pwm_max <= pwm_min or pwm_min <= 0:
+        pwm_min, pwm_max = 1000.0, 2000.0
+    sat_thr = pwm_min + 0.90 * (pwm_max - pwm_min)
     mot_stats = {}
     if motor_chs and rcou_a:
         avgs = []
         for c in motor_chs:
             vals = [r[c] for r in rcou_a]
-            sat_pct = 100.0 * sum(1 for v in vals if v >= 1900) / len(vals)
+            sat_pct = 100.0 * sum(1 for v in vals if v >= sat_thr) / len(vals)
             m_avg = mean(vals)
             avgs.append(m_avg)
             mot_stats[c] = {"min": min(vals), "avg": round(m_avg, 1), "max": max(vals), "sat_pct": round(sat_pct, 2)}
         spread = max(avgs) - min(avgs)
-        rep["motors"] = {"channels": mot_stats, "avg_spread_pwm": round(spread, 1)}
+        rep["motors"] = {"channels": mot_stats, "avg_spread_pwm": round(spread, 1), "sat_thresh_pwm": round(sat_thr, 1)}
         if spread > 120:
             add_finding("WARN", "MOTORS", f"Large motor PWM spread ({spread:.0f} us across {motor_chs}) -> check CG offset, bent arm, motor/ESC/prop symmetry.")
         max_sat = max(s["sat_pct"] for s in mot_stats.values())
         if max_sat > 1.0:
-            add_finding("CRITICAL", "MOTORS", f"Motor saturation detected (up to {max_sat:.1f}% >= 1900 us) -> underpowered or excessive PID/vibe.")
+            add_finding("CRITICAL", "MOTORS", f"Motor saturation detected (up to {max_sat:.1f}% >= {sat_thr:.0f} us) -> underpowered or excessive PID/vibe.")
 
     ct_a = [r for r in d["CTUN"] if t_in0 <= r["TimeUS"] * 1e-6 <= t_in1]
     if ct_a:
@@ -454,12 +495,16 @@ def diagnose(path, manual_win=None):
         rep["throttle"] = {
             "ThO_avg": round(tho_avg, 3),
             "ThH_avg": round(thh_avg, 3),
+            "ThH_start": round(ct_a[0]["ThH"], 3),
+            "ThH_end": round(ct_a[-1]["ThH"], 3),
             "MOT_THST_HOVER": params.get("MOT_THST_HOVER"),
             "INS_HNTCH_REF": h_ref,
         }
         if h_ref is not None and params.get("INS_HNTCH_ENABLE", 0) >= 1 and params.get("INS_HNTCH_MODE", 0) == 1:
             if abs(thh_avg - h_ref) > 0.045:
                 add_finding("WARN", "FILTER", f"Throttle-based notch INS_HNTCH_REF={h_ref:.3f} deviates from actual hover ThH={thh_avg:.3f} -> dynamic notch center frequency is shifted.")
+        if abs(tho_avg - ct_a[0]["ThH"]) > 0.06 and abs(ct_a[-1]["ThH"] - ct_a[0]["ThH"]) > 0.03:
+            add_finding("SUGGEST", "THROTTLE", f"Hover throttle ThH drifted during flight ({ct_a[0]['ThH']:.3f} -> {ct_a[-1]['ThH']:.3f}, actual ThO_avg={tho_avg:.3f}) -> set MOT_THST_HOVER={tho_avg:.2f}.")
         if thh_avg > 0.65:
             add_finding("WARN", "MOTORS", f"High hover throttle ThH={thh_avg:.2f} (>0.65) -> low thrust headroom for gust/recovery.")
 
@@ -476,7 +521,14 @@ def diagnose(path, manual_win=None):
             "BATT_LOW_VOLT": params.get("BATT_LOW_VOLT"),
             "BATT_CRT_VOLT": params.get("BATT_CRT_VOLT"),
             "BATT_LOW_MAH": params.get("BATT_LOW_MAH"),
+            "BATT_FS_LOW_ACT": params.get("BATT_FS_LOW_ACT"),
+            "BATT_FS_CRT_ACT": params.get("BATT_FS_CRT_ACT"),
+            "MOT_BAT_VOLT_MAX": params.get("MOT_BAT_VOLT_MAX"),
         }
+        if params.get("BATT_FS_LOW_ACT", 0) == 0 and params.get("BATT_FS_CRT_ACT", 0) == 0:
+            add_finding("WARN", "SAFETY", "Battery failsafe actions are both disabled (BATT_FS_LOW_ACT=0, BATT_FS_CRT_ACT=0) -> configure Land/RTL failsafe.")
+        if params.get("MOT_BAT_VOLT_MAX", 0) == 0 and vs[0] > 6.0:
+            add_finding("SUGGEST", "POWER", "Battery voltage thrust compensation disabled (MOT_BAT_VOLT_MAX=0) -> set MOT_BAT_VOLT_MAX/MIN for consistent hover throttle as battery drains.")
 
     # 2. Vibration & Multi-IMU & Notch FFT
     vibe_by_imu = collections.defaultdict(list)
@@ -530,6 +582,24 @@ def diagnose(path, manual_win=None):
     batch_fft = analyze_batch_fft(d, t_in0, t_in1)
     if batch_fft:
         rep["batch_fft"] = batch_fft
+        # Derive recommended throttle-based harmonic notch frequency from strongest peak
+        best_pk = None
+        for sk, axes in batch_fft.items():
+            for ax, info in axes.items():
+                if info["peaks"]:
+                    fr, amp = info["peaks"][0]
+                    if best_pk is None or amp > best_pk[1]:
+                        best_pk = (fr, amp, f"{sk}.{ax}")
+        if best_pk and "throttle" in rep:
+            fr_rec = round(best_pk[0], 1)
+            bw_rec = round(max(15.0, min(fr_rec * 0.5, 80.0)), 1)
+            rep["notch_recommendation"] = {
+                "source": best_pk[2],
+                "peak_hz": fr_rec,
+                "INS_HNTCH_FREQ": fr_rec,
+                "INS_HNTCH_BW": bw_rec,
+                "INS_HNTCH_REF": rep["throttle"]["ThH_avg"],
+            }
 
     # 3. External Navigation (VISP/VISV) & GPS & Rangefinder
     vp_a = [v for v in d["VISP"] if t0 <= v["TimeUS"] * 1e-6 <= t1]
@@ -661,16 +731,25 @@ def diagnose(path, manual_win=None):
         if abs(mean(p_)) > 1.5 or abs(mean(r_)) > 1.5:
             add_finding("SUGGEST", "TRIM", f"Static hover lean detected (Pitch mean={mean(p_):+.2f} deg, Roll mean={mean(r_):+.2f} deg) -> adjust battery CG or AHRS_TRIM_X/Y.")
 
-        # Distinguish outer-loop wobble (Des oscillates 0.5-1.6 Hz) vs inner-loop oscillation (>2 Hz in Err)
-        if att_rep["fft_DesPitch"] and 0.45 <= att_rep["fft_DesPitch"][0][0] <= 1.6 and att_rep["fft_DesPitch"][0][1] >= 0.75:
-            f0, a0 = att_rep["fft_DesPitch"][0]
-            add_finding("WARN", "WOBBLE", f"Outer-loop Pitch wobble at {f0:.2f} Hz (DesPitch amp={a0:.2f} deg) -> PSC_NE_VEL_P/D too aggressive for attitude bandwidth or VISO/GPS delay mismatch.")
-        if att_rep["fft_DesRoll"] and 0.45 <= att_rep["fft_DesRoll"][0][0] <= 1.6 and att_rep["fft_DesRoll"][0][1] >= 0.75:
-            f0, a0 = att_rep["fft_DesRoll"][0]
-            add_finding("WARN", "WOBBLE", f"Outer-loop Roll wobble at {f0:.2f} Hz (DesRoll amp={a0:.2f} deg) -> PSC_NE_VEL_P/D too aggressive for attitude bandwidth or VISO/GPS delay mismatch.")
+        # Distinguish outer-loop wobble (ONLY in position-controlled modes) vs inner-loop oscillation (>2 Hz in Err)
+        pos_modes = {3, 4, 5, 6, 16, 17, 22}  # AUTO/GUIDED/LOITER/RTL/POSHOLD/BRAKE/FLOWHOLD
+        att_pos = [r for r in att_a if mode_at(r["TimeUS"] * 1e-6) in pos_modes]
+        if len(att_pos) >= 32:
+            ts_p = [r["TimeUS"] * 1e-6 for r in att_pos]
+            fft_dp_pos = [(round(f, 2), round(a, 2)) for a, f in top_freqs_resample(ts_p, [r["DesPitch"] for r in att_pos], 0.25, 6.0, 3)]
+            fft_dr_pos = [(round(f, 2), round(a, 2)) for a, f in top_freqs_resample(ts_p, [r["DesRoll"] for r in att_pos], 0.25, 6.0, 3)]
+            if fft_dp_pos and 0.45 <= fft_dp_pos[0][0] <= 1.6 and fft_dp_pos[0][1] >= 0.75:
+                f0, a0 = fft_dp_pos[0]
+                add_finding("WARN", "WOBBLE", f"Outer-loop Pitch wobble at {f0:.2f} Hz (DesPitch amp={a0:.2f} deg) -> PSC_NE_VEL_P/D too aggressive for attitude bandwidth or VISO/GPS delay mismatch.")
+            if fft_dr_pos and 0.45 <= fft_dr_pos[0][0] <= 1.6 and fft_dr_pos[0][1] >= 0.75:
+                f0, a0 = fft_dr_pos[0]
+                add_finding("WARN", "WOBBLE", f"Outer-loop Roll wobble at {f0:.2f} Hz (DesRoll amp={a0:.2f} deg) -> PSC_NE_VEL_P/D too aggressive for attitude bandwidth or VISO/GPS delay mismatch.")
         if att_rep["fft_ErrPitch"] and att_rep["fft_ErrPitch"][0][0] >= 2.2 and att_rep["fft_ErrPitch"][0][1] >= 0.5:
             f0, a0 = att_rep["fft_ErrPitch"][0]
             add_finding("WARN", "WOBBLE", f"Inner-loop Pitch oscillation at {f0:.2f} Hz (Err amp={a0:.2f} deg) -> reduce ATC_RAT_PIT_P/D or tune harmonic notch.")
+        if att_rep["fft_ErrRoll"] and att_rep["fft_ErrRoll"][0][0] >= 2.2 and att_rep["fft_ErrRoll"][0][1] >= 0.5:
+            f0, a0 = att_rep["fft_ErrRoll"][0]
+            add_finding("WARN", "WOBBLE", f"Inner-loop Roll oscillation at {f0:.2f} Hz (Err amp={a0:.2f} deg) -> reduce ATC_RAT_RLL_P/D or tune harmonic notch.")
 
     pid_rep = {}
     for k in ("PIDR", "PIDP", "PIDY"):
@@ -710,6 +789,17 @@ def diagnose(path, manual_win=None):
             }
             if rms(ed_hold) > 5.0:
                 add_finding("WARN", "ALTITUDE", f"Altitude hold error elevated (RMS={rms(ed_hold):.1f} cm, max={max(abs(x) for x in ed_hold):.1f} cm) -> check RFND/BARO/PSC_D gains.")
+            # Detect unused healthy rangefinder while barometer suffers ground-effect turbulence
+            if "rangefinder" in rep and rep["rangefinder"]["valid_stat4_pct"] >= 95.0:
+                posz = int(round(params.get("EK3_SRC1_POSZ", 1)))
+                rng_use = params.get("EK3_RNG_USE_HGT", -1.0)
+                if posz == 1 and rng_use <= 0:
+                    balt_span = (max(r["BAlt"] for r in ct_a) - min(r["BAlt"] for r in ct_a)) if (ct_a and "BAlt" in ct_a[0]) else 0.0
+                    if rms(ed_hold) > 4.0 or balt_span > 1.2:
+                        add_finding(
+                            "WARN", "ALTITUDE",
+                            f"Healthy RangeFinder ({rep['rangefinder']['valid_stat4_pct']}%) is unused (EK3_SRC1_POSZ=1 Baro, EK3_RNG_USE_HGT={rng_use:.0f}; BAlt span={balt_span:.2f}m) -> set EK3_SRC1_POSZ=2 (indoor) or EK3_RNG_USE_HGT=70."
+                        )
 
     # 7. Steady Hover Accuracy (EKF vs VISP truth)
     hover_segs = []
@@ -878,13 +968,49 @@ def diagnose(path, manual_win=None):
     return rep
 
 
+def _extract_key_metrics(rep):
+    """Extract scalar metrics for quantitative A/B comparison."""
+    m = {}
+    m["airborne_err"] = rep.get("errors", {}).get("airborne")
+    if "motors" in rep:
+        m["motor_spread_us"] = rep["motors"].get("avg_spread_pwm")
+    if "vibration" in rep:
+        prim = next((v for v in rep["vibration"].values() if v.get("is_primary")), None)
+        if prim:
+            m["vibe_prim_avg"] = round(max(prim["X_avg"], prim["Y_avg"], prim["Z_avg"]), 2)
+            m["vibe_prim_max"] = round(max(prim["X_max"], prim["Y_max"], prim["Z_max"]), 1)
+    if "ekf4" in rep:
+        m["ekf_SV_p90"] = rep["ekf4"].get("SV_p90")
+        m["ekf_SP_p90"] = rep["ekf4"].get("SP_p90")
+    if "attitude" in rep:
+        m["att_roll_rms"] = rep["attitude"]["Roll"]["err_rms"]
+        m["att_pitch_rms"] = rep["attitude"]["Pitch"]["err_rms"]
+        m["att_yaw_rms"] = rep["attitude"]["Yaw"]["err_rms"]
+    if "pid" in rep:
+        if "PIDR" in rep["pid"]:
+            m["pid_roll_D_rms"] = rep["pid"]["PIDR"]["D_rms"]
+        if "PIDP" in rep["pid"]:
+            m["pid_pitch_D_rms"] = rep["pid"]["PIDP"]["D_rms"]
+    if "altitude_hold" in rep:
+        m["alt_hold_rms_cm"] = rep["altitude_hold"]["err_rms_cm"]
+    if rep.get("hover_segments"):
+        m["hover_ekf_p90_cm"] = round(mean([h["ekf_p90_cm"] for h in rep["hover_segments"]]), 2)
+        visp_vals = [h["visp_p90_cm"] for h in rep["hover_segments"] if "visp_p90_cm" in h]
+        if visp_vals:
+            m["hover_visp_p90_cm"] = round(mean(visp_vals), 2)
+    if rep.get("push_release_cycles"):
+        m["loiter_bounce_max_cm"] = round(max(c["bounce_ekf_cm"] for c in rep["push_release_cycles"]), 1)
+    return m
+
+
 def print_report(rep, cmp_rep=None):
     print(f"================ ARDUPILOT QUAD DIAGNOSTIC: {rep['file']} ================")
     print(f"Firmware      : {rep['firmware']}")
     print(f"Motor Channels: {rep['motor_channels']}")
     if rep["airborne"]:
         ab = rep["airborne"]
-        print(f"Airborne      : {ab['t0']:.1f}s -> {ab['t1']:.1f}s (dur {ab['dur']:.1f}s)")
+        extra = f" [selected from {len(rep.get('flights', []))} flights]" if len(rep.get("flights", [])) > 1 else ""
+        print(f"Airborne      : {ab['t0']:.1f}s -> {ab['t1']:.1f}s (dur {ab['dur']:.1f}s){extra}")
     print(f"Modes         : {[(t, nm) for t, _, nm in rep['modes']]}")
     print(f"Errors        : total={rep['errors']['total']}, airborne={rep['errors']['airborne']} {rep['errors']['list'][:5] if rep['errors']['list'] else ''}")
 
@@ -898,6 +1024,37 @@ def print_report(rep, cmp_rep=None):
                 diffs += 1
         if diffs == 0:
             print("  (no tuning parameter changes detected)")
+
+        m1 = _extract_key_metrics(cmp_rep)
+        m2 = _extract_key_metrics(rep)
+        labels = [
+            ("airborne_err", "Airborne ERR", ""),
+            ("motor_spread_us", "Motor PWM spread", "us"),
+            ("vibe_prim_avg", "Primary IMU Vibe avg", "m/s^2"),
+            ("vibe_prim_max", "Primary IMU Vibe max", "m/s^2"),
+            ("ekf_SV_p90", "EKF4 SV p90", ""),
+            ("ekf_SP_p90", "EKF4 SP p90", ""),
+            ("att_roll_rms", "Att Roll Err RMS", "deg"),
+            ("att_pitch_rms", "Att Pitch Err RMS", "deg"),
+            ("att_yaw_rms", "Att Yaw Err RMS", "deg"),
+            ("pid_roll_D_rms", "PIDR D_rms", ""),
+            ("pid_pitch_D_rms", "PIDP D_rms", ""),
+            ("alt_hold_rms_cm", "Alt Hold RMS", "cm"),
+            ("hover_ekf_p90_cm", "Hover EKF p90", "cm"),
+            ("hover_visp_p90_cm", "Hover VISP p90", "cm"),
+            ("loiter_bounce_max_cm", "Loiter Bounce max", "cm"),
+        ]
+        rows = []
+        for k, lbl, unit in labels:
+            v1, v2 = m1.get(k), m2.get(k)
+            if v1 is not None and v2 is not None:
+                delta = v2 - v1
+                u = f" {unit}" if unit else ""
+                rows.append(f"  {lbl:22s}: {v1} -> {v2}{u} ({delta:+.3g})")
+        if rows:
+            print(f"\n=== METRIC A/B COMPARISON ({cmp_rep['file']} -> {rep['file']}) ===")
+            for line in rows:
+                print(line)
 
     if not rep["airborne"]:
         print("\n[No airborne segment detected]")
@@ -927,6 +1084,9 @@ def print_report(rep, cmp_rep=None):
         for k, axes in rep["batch_fft"].items():
             parts = [f"{ax}:{d_['peaks'][:2]}" for ax, d_ in axes.items()]
             print(f"    {k}: " + " | ".join(parts))
+        if rep.get("notch_recommendation"):
+            nr = rep["notch_recommendation"]
+            print(f"  Notch Rec ({nr['source']}): INS_HNTCH_FREQ={nr['INS_HNTCH_FREQ']}, BW={nr['INS_HNTCH_BW']}, REF={nr['INS_HNTCH_REF']}")
 
     print("\n=== 3. SENSORS (EXTNAV / GPS / RFND) ===")
     if "extnav" in rep:
@@ -998,8 +1158,9 @@ def print_report(rep, cmp_rep=None):
 def main():
     ap = argparse.ArgumentParser(description="ArduPilot Quadcopter .bin Full Diagnostic")
     ap.add_argument("bin_path", help="Path to primary DataFlash .bin log")
-    ap.add_argument("--compare", help="Optional baseline .bin log for parameter diff")
+    ap.add_argument("--compare", help="Optional baseline .bin log for parameter & metric A/B diff")
     ap.add_argument("--window", help="Optional manual time window t0,t1 in seconds")
+    ap.add_argument("--flight", type=int, default=None, help="Optional 1-based flight index for multi-takeoff logs")
     ap.add_argument("--json", dest="json_out", help="Optional path to save structured JSON report")
     args = ap.parse_args()
 
@@ -1008,11 +1169,10 @@ def main():
         parts = [float(x) for x in args.window.split(",")]
         win = (parts[0], parts[1])
 
-    rep = diagnose(args.bin_path, manual_win=win)
+    rep = diagnose(args.bin_path, manual_win=win, flight_idx=args.flight)
     cmp_rep = None
     if args.compare:
-        p_cmp, _ = parse_bin(args.compare, {"MODE"})
-        cmp_rep = {"file": os.path.basename(args.compare), "params": p_cmp}
+        cmp_rep = diagnose(args.compare)
 
     print_report(rep, cmp_rep)
     if args.json_out:

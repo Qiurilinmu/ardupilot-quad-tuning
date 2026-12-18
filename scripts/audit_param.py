@@ -153,6 +153,10 @@ def audit(p, title):
         flag("WARN", "SAFETY", "FS_THR_ENABLE=0: no RC loss failsafe configured.")
     if p.get("BATT_LOW_MAH", 0) > 0 or p.get("BATT_CRT_MAH", 0) > 0:
         flag("SUGGEST", "BATTERY", f"mAh failsafe enabled (LOW={p.get('BATT_LOW_MAH')}, CRT={p.get('BATT_CRT_MAH')}); ensure current sensor is calibrated or set 0 if using voltage-only failsafe.")
+    if "BATT_FS_LOW_ACT" in p and "BATT_FS_CRT_ACT" in p and p.get("BATT_FS_LOW_ACT", 0) == 0 and p.get("BATT_FS_CRT_ACT", 0) == 0:
+        flag("WARN", "SAFETY", "Battery failsafe actions are both disabled (BATT_FS_LOW_ACT=0, BATT_FS_CRT_ACT=0); configure Land/RTL.")
+    if "MOT_BAT_VOLT_MAX" in p and p.get("MOT_BAT_VOLT_MAX", 0) == 0:
+        flag("SUGGEST", "POWER", "MOT_BAT_VOLT_MAX=0 disables battery voltage thrust compensation; set pack max/min voltage for stable hover.")
     print(f"  Battery FS   : LOW_V={p.get('BATT_LOW_VOLT')}V (act={p.get('BATT_FS_LOW_ACT')}), CRT_V={p.get('BATT_CRT_VOLT')}V (act={p.get('BATT_FS_CRT_ACT')}), LOW_MAH={p.get('BATT_LOW_MAH')}, CRT_MAH={p.get('BATT_CRT_MAH')}")
 
     # 4. EKF3 & Sensors
@@ -169,6 +173,8 @@ def audit(p, title):
             flag("CRITICAL", "EXTNAV", "EK3_SRC1 uses ExternalNav (6) but VISO_TYPE=0!")
         if p.get("GPS1_TYPE", p.get("GPS_TYPE", 0)) != 0 and px == 6:
             flag("SUGGEST", "EXTNAV", "ExternalNav active while GPS_TYPE != 0; verify indoor pre-arm / EKF fallback behavior.")
+    if p.get("RNGFND1_TYPE", 0) > 0 and pz == 1 and p.get("EK3_RNG_USE_HGT", -1) <= 0:
+        flag("SUGGEST", "ALTITUDE", "RangeFinder is configured (RNGFND1_TYPE>0) but unused for altitude (EK3_SRC1_POSZ=1 Baro, EK3_RNG_USE_HGT<=0); consider POSZ=2 (indoor) or EK3_RNG_USE_HGT=70.")
 
     # 5. Filters & Harmonic Notch
     print("\n=== 5. FILTERS & HARMONIC NOTCH ===")
