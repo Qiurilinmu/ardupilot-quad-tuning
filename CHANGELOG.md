@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Automated zero-dependency smoke & regression test suite (`tests/test_smoke.py`) using synthetic ArduPilot DataFlash `.bin` logs (including Batch Sampler `ISBH`/`ISBD` FFT, `VISV` delay sweep, `ATT` wobble FFT, and Loiter drag ratio) and `.param` fixtures.
-- GitHub Actions CI workflow (`.github/workflows/ci.yml`) testing Python 3.9 and 3.12 on every push and pull request.
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`) testing Python 3.11 and 3.12 on every push and pull request.
 - This `CHANGELOG.md` for structured version tracking.
 
 ## [1.0.0] - 2026-12-17
