@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""
+Zero-dependency smoke & regression test suite for ardupilot-quad-tuning.
+
+Generates synthetic ArduPilot DataFlash (.bin) and (.param) fixtures in a
+temporary directory (no real private flight logs needed) and verifies:
+  1. SKILL.md frontmatter & relative references integrity
+  2. Python syntax compilation of all scripts
+  3. diagnose_bin.py: motor auto-detection, Batch FFT peak accuracy,
+     VISV delay scan accuracy, outer-loop wobble detection, Loiter drag_ratio,
+     and two-log --compare parameter diff
+  4. audit_param.py: ArduCopter 4.6 (cm/s) vs 4.7+ (m/s) detection, RC/mode
+     decoding, safety checks, and --diff output
+"""
+
+import math
+import os
+import py_compile
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.join(ROOT, "scripts")
+sys.path.insert(0, SCRIPTS_DIR)
+
+import diagnose_bin  # noqa: E402
+import audit_param   # noqa: E402
+
+
+# ---------- Minimal synthetic ArduPilot DataFlash (.bin) writer ----------
+
+FMT_SIZES = {
+    "b": ("b", 1), "B": ("B", 1), "h": ("h", 2), "H": ("H", 2),
+    "i": ("i", 4), "I": ("I", 4), "f": ("f", 4), "d": ("d", 8),
+    "n": ("4s", 4), "N": ("16s", 16), "Z": ("64s", 64),
+    "c": ("h", 2), "C": ("H", 2), "e": ("i", 4), "E": ("I", 4),
+    "L": ("i", 4), "M": ("B", 1), "q": ("q", 8), "Q": ("Q", 8),
+    "a": ("32h", 64),
+}
+
+
+class BinWriter:
+    def __init__(self):
+        self.buf = bytearray()
+        self.defs = {}
+        self.next_id = 129
+
+    def define(self, name, fmt, cols):
+        mid = self.next_id
+        self.next_id += 1
+        sp = ["<"]
+        for ch in fmt:
+            sp.append(FMT_SIZES[ch][0])
+        st = struct.Struct("".join(sp))
+        flen = st.size + 3
+        self.defs[name] = (mid, fmt, st)
+        # FMT message (type 128, fixed 89 bytes)
+        self.buf.extend(b"\xA3\x95\x80")
+        self.buf.extend(struct.pack("<BB", mid, flen))
+        self.buf.extend(name.encode("ascii").ljust(4, b"\x00")[:4])
+        self.buf.extend(fmt.encode("ascii").ljust(16, b"\x00")[:16])
+        self.buf.extend(cols.encode("ascii").ljust(64, b"\x00")[:64])
+
+    def write(self, name, *vals):
+        mid, fmt, st = self.defs[name]
+        packed_vals = []
+        for ch, v in zip(fmt, vals):
+            if ch in ("n", "N", "Z"):
+                sz = FMT_SIZES[ch][1]
+                packed_vals.append(v.encode("ascii").ljust(sz, b"\x00")[:sz])
+            elif ch == "a":
+                packed_vals.extend(v)
+            else:
+                packed_vals.append(v)
+        self.buf.extend(b"\xA3\x95")
+        self.buf.append(mid)
+        self.buf.extend(st.pack(*packed_vals))
+
+    def save(self, path):
+        with open(path, "wb") as f:
+            f.write(self.buf)
+
+
+def build_synthetic_bin(path, viso_delay_param=60.0, pitch_wobble_deg=1.1, loit_speed=0.5):
+    w = BinWriter()
+    w.define("PARM", "QZf", "TimeUS,Name,Value")
+    w.define("MSG", "QZ", "TimeUS,Message")
+    w.define("MODE", "QBB", "TimeUS,Mode,ModeNum")
+    w.define("RCOU", "QHHHHHHHHHHHH", "TimeUS,C1,C2,C3,C4,C5,C6,C7,C8,C9,C10,C11,C12")
+    w.define("RCIN", "QHHHH", "TimeUS,C1,C2,C3,C4")
+    w.define("CTUN", "Qff", "TimeUS,ThO,ThH")
+    w.define("VIBE", "QBfffI", "TimeUS,IMU,VibeX,VibeY,VibeZ,Clip")
+    w.define("ATT", "Qcccccc", "TimeUS,DesRoll,Roll,DesPitch,Pitch,DesYaw,Yaw")
+    w.define("PIDR", "Qffffff", "TimeUS,Tar,Act,P,I,D,FF")
+    w.define("PIDP", "Qffffff", "TimeUS,Tar,Act,P,I,D,FF")
+    w.define("PIDY", "Qffffff", "TimeUS,Tar,Act,P,I,D,FF")
+    w.define("PSCN", "Qfffff", "TimeUS,TPN,PN,TVN,VN,TAN")
+    w.define("PSCE", "Qfffff", "TimeUS,TPE,PE,TVE,VE,TAE")
+    w.define("PSCD", "Qffff", "TimeUS,TPD,PD,TVD,VD")
+    w.define("VISP", "Qfff", "TimeUS,PX,PY,PZ")
+    w.define("VISV", "Qfff", "TimeUS,VX,VY,VZ")
+    w.define("XKF4", "QBffff", "TimeUS,C,SV,SP,SH,SM")
+    w.define("RFND", "QfB", "TimeUS,Dist,Stat")
+    w.define("ISBH", "QHBBHffQ", "TimeUS,N,type,instance,smp_cnt,smp_rate,mul,sample_us")
+    w.define("ISBD", "QHHaaa", "TimeUS,N,seqno,x,y,z")
+
+    w.write("MSG", 1000, "ArduCopter V4.7.0 (synthetic-test)")
+    params = {
+        "SERVO9_FUNCTION": 36.0, "SERVO10_FUNCTION": 33.0,
+        "SERVO11_FUNCTION": 34.0, "SERVO12_FUNCTION": 35.0,
+        "EK3_PRIMARY": 1.0, "EK3_ACC_P_NSE": 0.55,
+        "EK3_SRC1_POSXY": 6.0, "EK3_SRC1_VELXY": 6.0,
+        "EK3_SRC1_POSZ": 2.0, "EK3_SRC1_YAW": 6.0,
+        "VISO_TYPE": 1.0, "VISO_DELAY_MS": viso_delay_param,
+        "VISO_POS_M_NSE": 0.04, "VISO_VEL_M_NSE": 0.06,
+        "INS_HNTCH_ENABLE": 1.0, "INS_HNTCH_MODE": 1.0,
+        "INS_HNTCH_FREQ": 256.0, "INS_HNTCH_REF": 0.30,
+        "MOT_THST_HOVER": 0.30, "FS_VIBE_ENABLE": 1.0,
+        "LOIT_SPEED_MS": loit_speed, "LOIT_ANG_MAX": 15.0,
+        "LOIT_ACC_MAX_M": 1.5, "LOIT_BRK_DELAY": 1.0,
+        "LOIT_BRK_ACC_M": 2.0, "LOIT_BRK_JRK_M": 4.0,
+        "LOIT_OPTIONS": 0.0,
+    }
+    for k, v in params.items():
+        w.write("PARM", 1000, k, v)
+
+    w.write("MODE", 1_000_000, 5, 5)  # LOITER
+
+    # Simulate 20s airborne (t = 10.0s .. 30.0s) at 20 Hz
+    true_delay_s = 0.040  # 40 ms true sensor delay
+    for step in range(400):
+        t = 10.0 + step * 0.05
+        tus = int(t * 1e6)
+        w.write("RCOU", tus, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1500, 1560, 1580, 1600, 1550)
+        w.write("RCIN", tus, 1500, 1500, 1500, 1500)
+        w.write("CTUN", tus, 0.30, 0.30)
+        w.write("VIBE", tus, 0, 22.0, 9.0, 6.0, 0)
+        w.write("VIBE", tus, 1, 11.0, 5.0, 3.0, 0)
+
+        des_p = pitch_wobble_deg * math.sin(2 * math.pi * 0.90 * t)
+        act_p = -0.3 + 0.85 * pitch_wobble_deg * math.sin(2 * math.pi * 0.90 * t - 0.3)
+        w.write("ATT", tus, 0, 0, int(des_p * 100), int(act_p * 100), 0, 100)
+        w.write("PIDR", tus, 0.05, 0.04, 0.005, 0.01, 0.004, 0.0)
+        w.write("PIDP", tus, 0.08, 0.06, 0.006, 0.01, 0.004, 0.0)
+        w.write("PIDY", tus, 0.10, 0.08, 0.02, 0.02, 0.0, 0.0)
+
+        # Sinusoidal horizontal motion so VISV delay scan has strong signal
+        vn_now = 0.6 * math.sin(2 * math.pi * 0.35 * t)
+        ve_now = 0.5 * math.cos(2 * math.pi * 0.25 * t)
+        vn_del = 0.6 * math.sin(2 * math.pi * 0.35 * (t - true_delay_s))
+        ve_del = 0.5 * math.cos(2 * math.pi * 0.25 * (t - true_delay_s))
+        w.write("PSCN", tus, 0.0, 0.01, vn_now, vn_now, 0.0)
+        w.write("PSCE", tus, 0.0, 0.01, ve_now, ve_now, 0.0)
+        w.write("PSCD", tus, -1.2, -1.21, 0.0, 0.0)
+        w.write("VISP", tus, 0.01, 0.01, -1.2)
+        w.write("VISV", tus, vn_del, ve_del, 0.0)
+        w.write("XKF4", tus, 1, 0.08, 0.09, 0.02, 0.04)
+        w.write("RFND", tus, 1.20, 4)
+
+    # Inject synthetic Batch Sampler (ISBH + ISBD) with 256 Hz pure tone on X @ 1024 Hz
+    fs = 1024.0
+    mul = 100.0
+    w.write("ISBH", 15_000_000, 1, 0, 0, 256, fs, mul, 15_000_000)
+    for seq in range(8):
+        xs = [int(round(mul * 1.5 * math.sin(2 * math.pi * 256.0 * (seq * 32 + k) / fs))) for k in range(32)]
+        zs = [0] * 32
+        w.write("ISBD", 15_000_000 + seq * 1000, 1, seq, xs, zs, zs)
+
+    w.save(path)
+
+
+class TestArduPilotQuadTuningSkill(unittest.TestCase):
+    def test_skill_markdown_frontmatter_and_links(self):
+        skill_md = os.path.join(ROOT, "SKILL.md")
+        self.assertTrue(os.path.isfile(skill_md))
+        with open(skill_md, "r", encoding="utf-8") as f:
+            text = f.read()
+        self.assertTrue(text.startswith("---\n"), "SKILL.md must begin with YAML frontmatter")
+        fm = text.split("---", 2)[1]
+        self.assertIn("name: ardupilot-quad-tuning", fm)
+        self.assertIn("description:", fm)
+        # Verify relative links to references/ or scripts/ resolve
+        for rel in re.findall(r"\]\(\./([^)]+)\)", text):
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, rel)), f"Missing linked file: {rel}")
+
+    def test_scripts_compile_cleanly(self):
+        for name in ("diagnose_bin.py", "audit_param.py"):
+            py_compile.compile(os.path.join(SCRIPTS_DIR, name), doraise=True)
+
+    def test_diagnose_bin_synthetic_metrics_and_compare(self):
+        with tempfile.TemporaryDirectory() as td:
+            b1 = os.path.join(td, "before.bin")
+            b2 = os.path.join(td, "after.bin")
+            build_synthetic_bin(b1, viso_delay_param=60.0, pitch_wobble_deg=1.1, loit_speed=0.5)
+            build_synthetic_bin(b2, viso_delay_param=40.0, pitch_wobble_deg=0.2, loit_speed=1.5)
+
+            rep1 = diagnose_bin.diagnose(b1)
+            self.assertEqual(rep1["motor_channels"], ["C10", "C11", "C12", "C9"])
+            self.assertEqual(rep1["errors"]["airborne"], 0)
+            self.assertEqual(rep1["extnav"]["optimal_shift_ms"], 40)
+            self.assertAlmostEqual(rep1["extnav"]["hz"], 20.0, delta=0.5)
+
+            # Batch FFT should detect injected 256 Hz peak
+            peaks = rep1["batch_fft"]["ACCEL_IMU0"]["X"]["peaks"]
+            self.assertTrue(any(abs(fr - 256.0) <= 8.0 for fr, _ in peaks), f"Unexpected peaks: {peaks}")
+
+            # Automated findings should flag EXTNAV delay, WOBBLE, and LOITER drag_ratio
+            mods = {f["module"] for f in rep1["findings"]}
+            self.assertIn("EXTNAV", mods)
+            self.assertIn("WOBBLE", mods)
+            self.assertIn("LOITER", mods)
+
+            # CLI --compare smoke test
+            proc = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS_DIR, "diagnose_bin.py"), b2, "--compare", b1],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("VISO_DELAY_MS: 60.0 -> 40.0", proc.stdout)
+            self.assertIn("LOIT_SPEED_MS: 0.5 -> 1.5", proc.stdout)
+
+    def test_audit_param_46_and_47_schemas(self):
+        with tempfile.TemporaryDirectory() as td:
+            p47 = os.path.join(td, "v47.param")
+            p46 = os.path.join(td, "v46.param")
+            with open(p47, "w", encoding="utf-8") as f:
+                f.write(
+                    "# ArduCopter 4.7 synthetic\n"
+                    "FLTMODE_CH,7\nFLTMODE1,0\nFLTMODE6,5\nRC6_OPTION,55\n"
+                    "SERVO9_FUNCTION,36\nSERVO10_FUNCTION,33\nSERVO11_FUNCTION,34\nSERVO12_FUNCTION,35\n"
+                    "EK3_SRC1_POSXY,6\nEK3_SRC1_VELXY,6\nEK3_SRC1_POSZ,2\nEK3_SRC1_YAW,6\n"
+                    "VISO_TYPE,1\nPSC_NE_VEL_P,2.8\nLOIT_SPEED_MS,0.5\nLOIT_ANG_MAX,15\nLOIT_BRK_DELAY,1.0\n"
+                )
+            with open(p46, "w", encoding="utf-8") as f:
+                f.write(
+                    "FLTMODE_CH 5\nFLTMODE1 0\nFLTMODE6 5\n"
+                    "SERVO1_FUNCTION 33\nSERVO2_FUNCTION 34\nSERVO3_FUNCTION 35\nSERVO4_FUNCTION 36\n"
+                    "PSC_VELXY_P 2.2\nLOIT_SPEED 150\nLOIT_ANG_MAX 8\nLOIT_BRK_DELAY 0.0\n"
+                )
+
+            proc = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS_DIR, "audit_param.py"), p47, "--diff", p46],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("ArduCopter 4.7+", proc.stdout)
+            self.assertIn("CH6: Guided (55)", proc.stdout)
+            self.assertIn("Loiter drag ratio", proc.stdout)
+            self.assertIn("DIFF vs REF", proc.stdout)
+
+            parsed46 = audit_param.load_param(p46)
+            spd, nm = audit_param.get_compat(parsed46, [("LOIT_SPEED_MS", 1.0), ("LOIT_SPEED", 0.01)])
+            self.assertEqual(nm, "LOIT_SPEED")
+            self.assertAlmostEqual(spd, 1.5, places=3)
+
+
+if __name__ == "__main__":
+    unittest.main()
