@@ -685,6 +685,28 @@ def diagnose(path, manual_win=None, flight_idx=None):
             "status_min": min(g.get("Status", 0) for g in gps_a),
         }
 
+    # Compass hard-iron offset & external compass audit (when compass yaw is active)
+    if int(round(params.get("EK3_SRC1_YAW", 1))) in (1, 3):
+        ofs_specs = [
+            (1, "COMPASS_USE", ("COMPASS_OFS_X", "COMPASS_OFS_Y", "COMPASS_OFS_Z")),
+            (2, "COMPASS_USE2", ("COMPASS_OFS2_X", "COMPASS_OFS2_Y", "COMPASS_OFS2_Z")),
+            (3, "COMPASS_USE3", ("COMPASS_OFS3_X", "COMPASS_OFS3_Y", "COMPASS_OFS3_Z")),
+        ]
+        for idx_c, use_k, ofs_ks in ofs_specs:
+            if params.get(use_k, 0) >= 1 and all(k in params for k in ofs_ks):
+                vals = [params[k] for k in ofs_ks]
+                if max(abs(v) for v in vals) > 600.0:
+                    add_finding(
+                        "WARN", "COMPASS",
+                        f"Compass{idx_c} hard-iron offsets excessive ({vals[0]:.0f}, {vals[1]:.0f}, {vals[2]:.0f}; limit ±600) -> high magnetic distortion; recalibrate outdoors or switch to external compass."
+                    )
+        unused_ext = [
+            i for i in (2, 3)
+            if params.get(f"COMPASS_EXTERN{i}", 0) == 1 and params.get(f"COMPASS_USE{i}", 0) == 0
+        ]
+        if unused_ext and params.get("COMPASS_USE", 0) >= 1 and params.get("COMPASS_EXTERNAL", 0) != 1:
+            add_finding("SUGGEST", "COMPASS", f"External compass {unused_ext} detected but disabled (COMPASS_USE*=0) while internal compass is primary -> consider enabling & calibrating external compass.")
+
     rf_a = [r for r in d["RFND"] if t_in0 <= r["TimeUS"] * 1e-6 <= t_in1]
     if rf_a:
         stats_c = collections.Counter(r.get("Stat", -1) for r in rf_a)
@@ -791,6 +813,37 @@ def diagnose(path, manual_win=None, flight_idx=None):
         if att_rep["fft_ErrRoll"] and att_rep["fft_ErrRoll"][0][0] >= 2.2 and att_rep["fft_ErrRoll"][0][1] >= 0.5:
             f0, a0 = att_rep["fft_ErrRoll"][0]
             add_finding("WARN", "WOBBLE", f"Inner-loop Roll oscillation at {f0:.2f} Hz (Err amp={a0:.2f} deg) -> reduce ATC_RAT_RLL_P/D or tune harmonic notch.")
+
+        # GPS course vs tilt-acceleration heading consistency check (detects compass orientation/yaw flyaway)
+        if gps_a and len(att_a) >= 10:
+            crs_diffs = []
+            j_att = 0
+            for g in gps_a:
+                if g.get("Status", 0) < 3 or g.get("Spd", 0.0) < 0.45:
+                    continue
+                tg = g["TimeUS"] * 1e-6
+                while j_att < len(att_a) - 1 and att_a[j_att + 1]["TimeUS"] * 1e-6 < tg:
+                    j_att += 1
+                a = att_a[j_att]
+                if math.hypot(a["Roll"], a["Pitch"]) < 3.0:
+                    continue
+                ax_b = -math.sin(math.radians(a["Pitch"]))
+                ay_b = math.sin(math.radians(a["Roll"]))
+                yr = math.radians(a["Yaw"])
+                an = ax_b * math.cos(yr) - ay_b * math.sin(yr)
+                ae = ax_b * math.sin(yr) + ay_b * math.cos(yr)
+                exp_crs = (math.degrees(math.atan2(ae, an)) + 360.0) % 360.0
+                diff = abs(((g["GCrs"] - exp_crs + 180.0) % 360.0) - 180.0)
+                crs_diffs.append(diff)
+            if len(crs_diffs) >= 5:
+                med_diff = pct(crs_diffs, 50)
+                rep["gps"]["heading_mismatch_deg"] = round(med_diff, 1)
+                sv_max = rep.get("ekf4", {}).get("SV_max", 0.0)
+                if med_diff >= 65.0 and (sv_max >= 0.45 or len(att_pos) >= 10):
+                    add_finding(
+                        "CRITICAL", "COMPASS",
+                        f"Severe heading/compass mismatch: GPS course deviates ~{med_diff:.0f} deg from tilt-acceleration direction (n={len(crs_diffs)}) -> Toilet-bowl / flyaway risk! Check COMPASS_ORIENT, recalibrate outdoors, or switch to external compass / GPS yaw."
+                    )
 
     pid_rep = {}
     for k in ("PIDR", "PIDP", "PIDY"):

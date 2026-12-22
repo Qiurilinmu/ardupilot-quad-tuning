@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- GPS course vs. tilt-acceleration heading consistency detector (`diagnose_bin.py`) to automatically catch compass orientation/yaw mismatches (`>= 65°`) that cause Loiter/Land toilet-bowling and flyaways.
+- Compass hard-iron offset limit check (`|COMPASS_OFS_*| > 600`) and unused external compass advisory across both `diagnose_bin.py` and `audit_param.py`.
 - Multi-frame support (`Quad / Hexa / Octa / OctaQuad / Y6 / Tri / DodecaHexa`) across `diagnose_bin.py` and `audit_param.py` via `FRAME_CLASS` motor-count validation and report headers.
 - Automatic `XKF4 SM` (magnetometer innovation >= 1.0) magnetic anomaly detection and high thrust-to-weight ratio (`ThH < 0.20`) advisory in `diagnose_bin.py`.
 - Quantitative `METRIC A/B COMPARISON` table in `scripts/diagnose_bin.py --compare` alongside parameter diffs (comparing vibration, EKF4 `SV/SP`, attitude RMS, D-term noise, altitude hold, hover `p90`, and Loiter bounce).

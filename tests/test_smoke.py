@@ -339,6 +339,48 @@ class TestArduPilotQuadTuningSkill(unittest.TestCase):
             self.assertTrue(any("SM(mag)" in f["message"] for f in rep["findings"]))
             self.assertTrue(any("Very low hover throttle" in f["message"] for f in rep["findings"]))
 
+    def test_compass_heading_mismatch_flyaway_and_offset_detection(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "flyaway.bin")
+            w = BinWriter()
+            w.define("PARM", "QZf", "TimeUS,Name,Value")
+            w.define("MSG", "QZ", "TimeUS,Message")
+            w.define("MODE", "QBB", "TimeUS,Mode,ModeNum")
+            w.define("RCOU", "QHHHH", "TimeUS,C1,C2,C3,C4")
+            w.define("ATT", "Qcccccc", "TimeUS,DesRoll,Roll,DesPitch,Pitch,DesYaw,Yaw")
+            w.define("GPS", "QBBBHff", "TimeUS,I,Status,NSats,HDop,Spd,GCrs")
+            w.define("XKF4", "QBffff", "TimeUS,C,SV,SP,SH,SM")
+
+            w.write("MSG", 1000, "ArduCopter V4.7.0 (flyaway-test)")
+            for k, v in {
+                "FRAME_CLASS": 1.0,
+                "SERVO1_FUNCTION": 33.0, "SERVO2_FUNCTION": 34.0,
+                "SERVO3_FUNCTION": 35.0, "SERVO4_FUNCTION": 36.0,
+                "EK3_SRC1_POSXY": 3.0, "EK3_SRC1_VELXY": 3.0, "EK3_SRC1_YAW": 1.0,
+                "COMPASS_USE": 1.0, "COMPASS_EXTERNAL": 0.0,
+                "COMPASS_OFS_X": -870.0, "COMPASS_OFS_Y": -1390.0, "COMPASS_OFS_Z": 760.0,
+                "COMPASS_EXTERN3": 1.0, "COMPASS_USE3": 0.0,
+            }.items():
+                w.write("PARM", 1000, k, v)
+            w.write("MODE", 1_000_000, 5, 5)  # LOITER
+
+            # Pitch=-8 deg with Yaw=0 expects North (0 deg), but GPS moves ~150 deg (compass wrong by 150 deg!)
+            for step in range(200):
+                t = 10.0 + step * 0.05
+                tus = int(t * 1e6)
+                w.write("RCOU", tus, 1520, 1530, 1525, 1515)
+                w.write("ATT", tus, 0, 0, -800, -800, 0, 0)
+                w.write("GPS", tus, 0, 6, 25, 60, 1.5, 150.0)
+                w.write("XKF4", tus, 0, 0.95, 0.25, 0.02, 0.20)
+            w.save(p)
+
+            rep = diagnose_bin.diagnose(p)
+            self.assertGreaterEqual(rep["gps"]["heading_mismatch_deg"], 140.0)
+            msgs = [f["message"] for f in rep["findings"]]
+            self.assertTrue(any("Severe heading/compass mismatch" in m for m in msgs), f"Missing flyaway finding: {msgs}")
+            self.assertTrue(any("hard-iron offsets excessive" in m for m in msgs), f"Missing offset finding: {msgs}")
+            self.assertTrue(any("External compass [3] detected but disabled" in m for m in msgs), f"Missing ext compass finding: {msgs}")
+
     def test_audit_param_46_and_47_schemas(self):
         with tempfile.TemporaryDirectory() as td:
             p47 = os.path.join(td, "v47.param")

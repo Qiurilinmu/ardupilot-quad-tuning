@@ -178,6 +178,19 @@ def audit(p, title):
             flag("SUGGEST", "EXTNAV", "ExternalNav active while GPS_TYPE != 0; verify indoor pre-arm / EKF fallback behavior.")
     if p.get("RNGFND1_TYPE", 0) > 0 and pz == 1 and p.get("EK3_RNG_USE_HGT", -1) <= 0:
         flag("SUGGEST", "ALTITUDE", "RangeFinder is configured (RNGFND1_TYPE>0) but unused for altitude (EK3_SRC1_POSZ=1 Baro, EK3_RNG_USE_HGT<=0); consider POSZ=2 (indoor) or EK3_RNG_USE_HGT=70.")
+    if yw in (1, 3):
+        for idx_c, use_k, ofs_ks in (
+            (1, "COMPASS_USE", ("COMPASS_OFS_X", "COMPASS_OFS_Y", "COMPASS_OFS_Z")),
+            (2, "COMPASS_USE2", ("COMPASS_OFS2_X", "COMPASS_OFS2_Y", "COMPASS_OFS2_Z")),
+            (3, "COMPASS_USE3", ("COMPASS_OFS3_X", "COMPASS_OFS3_Y", "COMPASS_OFS3_Z")),
+        ):
+            if p.get(use_k, 0) >= 1 and all(k in p for k in ofs_ks):
+                vals = [p[k] for k in ofs_ks]
+                if max(abs(v) for v in vals) > 600.0:
+                    flag("WARN", "COMPASS", f"Compass{idx_c} hard-iron offsets excessive ({vals[0]:.0f}, {vals[1]:.0f}, {vals[2]:.0f}; limit ±600) -> recalibrate outdoors before GPS/Loiter flight!")
+        unused_ext = [i for i in (2, 3) if p.get(f"COMPASS_EXTERN{i}", 0) == 1 and p.get(f"COMPASS_USE{i}", 0) == 0]
+        if unused_ext and p.get("COMPASS_USE", 0) >= 1 and p.get("COMPASS_EXTERNAL", 0) != 1:
+            flag("SUGGEST", "COMPASS", f"External compass {unused_ext} detected but disabled while internal compass is primary -> consider enabling external compass.")
 
     # 5. Filters & Harmonic Notch
     print("\n=== 5. FILTERS & HARMONIC NOTCH ===")
