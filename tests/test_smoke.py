@@ -414,6 +414,43 @@ class TestArduPilotQuadTuningSkill(unittest.TestCase):
             self.assertEqual(nm, "LOIT_SPEED")
             self.assertAlmostEqual(spd, 1.5, places=3)
 
+    def test_preflight_check_nogo_and_go(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad_p = os.path.join(td, "bad.param")
+            good_p = os.path.join(td, "good.param")
+            with open(bad_p, "w", encoding="utf-8") as f:
+                f.write(
+                    "FRAME_CLASS,2\n"
+                    "SERVO1_FUNCTION,33\nSERVO2_FUNCTION,34\nSERVO3_FUNCTION,35\nSERVO4_FUNCTION,36\n"
+                    "ARMING_CHECK,0\nEK3_SRC1_YAW,1\nCOMPASS_USE,1\n"
+                    "COMPASS_OFS_X,-871\nCOMPASS_OFS_Y,-1390\nCOMPASS_OFS_Z,767\n"
+                    "INS_HNTCH_ENABLE,1\nINS_HNTCH_MODE,1\nINS_HNTCH_REF,0\n"
+                )
+            with open(good_p, "w", encoding="utf-8") as f:
+                f.write(
+                    "FRAME_CLASS,2\n"
+                    "SERVO1_FUNCTION,33\nSERVO2_FUNCTION,34\nSERVO3_FUNCTION,35\n"
+                    "SERVO4_FUNCTION,36\nSERVO5_FUNCTION,37\nSERVO6_FUNCTION,38\n"
+                    "ARMING_CHECK,1\nFS_THR_ENABLE,1\nBATT_FS_LOW_ACT,2\nMOT_BAT_VOLT_MAX,50.4\nMOT_BAT_VOLT_MIN,39.6\n"
+                    "EK3_SRC1_YAW,1\nCOMPASS_USE,1\nCOMPASS_OFS_X,120\nCOMPASS_OFS_Y,-80\nCOMPASS_OFS_Z,50\n"
+                    "INS_HNTCH_ENABLE,1\nINS_HNTCH_MODE,1\nINS_HNTCH_REF,0.165\nMOT_THST_HOVER,0.165\n"
+                )
+
+            p_bad = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS_DIR, "audit_param.py"), bad_p, "--preflight"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(p_bad.returncode, 2)
+            self.assertIn("PRE-FLIGHT VERDICT: [NO-GO]", p_bad.stdout)
+            self.assertIn("Excessive compass offsets", p_bad.stdout)
+            self.assertIn("INS_HNTCH_REF=0", p_bad.stdout)
+
+            p_good = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS_DIR, "audit_param.py"), good_p, "--preflight"],
+                capture_output=True, text=True, check=True,
+            )
+            self.assertIn("PRE-FLIGHT VERDICT: [GO]", p_good.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

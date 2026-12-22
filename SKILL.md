@@ -58,8 +58,12 @@ description: >-
 8. 油门回中定高误差（含水平机动耦合）；
 9. Loiter 阻尼比 `drag_ratio` 与每次 **推杆 → 松杆的滑行与回弹距离（`BOUNCE`）**。
 
-### 1.2 体检或对比 `.param` / `.parm` 参数表
+### 1.2 起飞前全面预检与 `.param` / `.parm` 参数表体检
 
+- **起飞前全面预检（输出 `GO / CAUTION / NO-GO` 放行结论，有致命隐患返回退出码 2）**：
+  ```bash
+  python scripts/audit_param.py <drone.param> --preflight
+  ```
 - **单参数表体检（自动解码飞行模式、全部 RC 辅助开关、电机映射与安全项）**：
   ```bash
   python scripts/audit_param.py <drone.param>

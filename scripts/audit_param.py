@@ -13,6 +13,7 @@ Zero-dependency parser that decodes:
 
 Usage:
     python audit_param.py quad.param
+    python audit_param.py quad.param --preflight
     python audit_param.py quad.param --diff ref.param
 """
 
@@ -244,10 +245,147 @@ def audit(p, title):
             print(f"  [{sev:8s}] ({mod}) {msg}")
 
 
+def preflight_check(p, title):
+    """Run structured pre-flight Go/No-Go checklist on a .param file. Returns (verdict, blockers, cautions, passes)."""
+    blockers = []
+    cautions = []
+    passes = []
+
+    def check(ok, cat, pass_msg, fail_msg, blocker=False):
+        if ok:
+            passes.append((cat, pass_msg))
+        elif blocker:
+            blockers.append((cat, fail_msg))
+        else:
+            cautions.append((cat, fail_msg))
+
+    # 1. Motor count vs FRAME_CLASS
+    frame_expected = {1: ("Quad", 4), 2: ("Hexa", 6), 3: ("Octa", 8), 4: ("OctaQuad", 8), 5: ("Y6", 6), 7: ("Tri", 3), 12: ("DodecaHexa", 12)}
+    fc = int(round(p.get("FRAME_CLASS", 1)))
+    fc_label, exp_m = frame_expected.get(fc, (f"Class_{fc}", 4))
+    motors = [f"OUT{ch}" for ch in range(1, 17) if 33 <= int(round(p.get(f"SERVO{ch}_FUNCTION", 0))) <= 40]
+    check(
+        len(motors) == exp_m, "MOTORS",
+        f"{fc_label} motor layout OK ({len(motors)}/{exp_m}: {', '.join(motors)})",
+        f"Motor count mismatch: detected {len(motors)} ({motors}), expected {exp_m} for {fc_label} (FRAME_CLASS={fc})",
+        blocker=True,
+    )
+
+    # 2. Arming & Radio / Battery Failsafe
+    check(
+        p.get("ARMING_CHECK", 1) != 0, "SAFETY",
+        f"ARMING_CHECK enabled ({int(round(p.get('ARMING_CHECK', 1)))})",
+        "ARMING_CHECK=0 disables all pre-arm safety checks!",
+        blocker=True,
+    )
+    check(
+        p.get("FS_THR_ENABLE", 1) != 0, "SAFETY",
+        f"Radio throttle failsafe enabled (FS_THR_ENABLE={int(round(p.get('FS_THR_ENABLE', 1)))})",
+        "FS_THR_ENABLE=0: RC loss failsafe is disabled",
+        blocker=False,
+    )
+    if "BATT_FS_LOW_ACT" in p or "BATT_FS_CRT_ACT" in p:
+        has_bfs = (p.get("BATT_FS_LOW_ACT", 0) != 0) or (p.get("BATT_FS_CRT_ACT", 0) != 0)
+        check(
+            has_bfs, "BATTERY",
+            f"Battery failsafe active (LOW_ACT={p.get('BATT_FS_LOW_ACT')}, CRT_ACT={p.get('BATT_FS_CRT_ACT')})",
+            "Both BATT_FS_LOW_ACT=0 and BATT_FS_CRT_ACT=0: no low-battery protection!",
+            blocker=False,
+        )
+    if "MOT_BAT_VOLT_MAX" in p:
+        check(
+            p.get("MOT_BAT_VOLT_MAX", 0) > 0, "POWER",
+            f"Battery voltage thrust compensation enabled ({p.get('MOT_BAT_VOLT_MIN')}V..{p.get('MOT_BAT_VOLT_MAX')}V)",
+            "MOT_BAT_VOLT_MAX=0: voltage thrust compensation disabled",
+            blocker=False,
+        )
+
+    # 3. Navigation & Compass Heading Safety (Flyaway Prevention)
+    px = int(round(p.get("EK3_SRC1_POSXY", 3)))
+    vx = int(round(p.get("EK3_SRC1_VELXY", 3)))
+    pz = int(round(p.get("EK3_SRC1_POSZ", 1)))
+    yw = int(round(p.get("EK3_SRC1_YAW", 1)))
+    if px == 6 or vx == 6:
+        check(
+            p.get("VISO_TYPE", 0) != 0, "EXTNAV",
+            f"ExternalNav configured (VISO_TYPE={p.get('VISO_TYPE')}, DELAY={p.get('VISO_DELAY_MS')}ms)",
+            "EK3_SRC1 uses ExternalNav (6) but VISO_TYPE=0!",
+            blocker=True,
+        )
+    if pz == 2:
+        check(
+            p.get("RNGFND1_TYPE", 0) != 0, "ALTITUDE",
+            f"RangeFinder altitude source active (RNGFND1_TYPE={p.get('RNGFND1_TYPE')})",
+            "EK3_SRC1_POSZ=2 (RangeFinder) but RNGFND1_TYPE=0!",
+            blocker=True,
+        )
+    elif p.get("RNGFND1_TYPE", 0) > 0 and pz == 1 and p.get("EK3_RNG_USE_HGT", -1) <= 0:
+        cautions.append(("ALTITUDE", "RangeFinder installed (RNGFND1_TYPE>0) but unused (POSZ=1 Baro, EK3_RNG_USE_HGT<=0)"))
+
+    if yw in (1, 3):
+        bad_ofs = []
+        for idx_c, use_k, ofs_ks in (
+            (1, "COMPASS_USE", ("COMPASS_OFS_X", "COMPASS_OFS_Y", "COMPASS_OFS_Z")),
+            (2, "COMPASS_USE2", ("COMPASS_OFS2_X", "COMPASS_OFS2_Y", "COMPASS_OFS2_Z")),
+            (3, "COMPASS_USE3", ("COMPASS_OFS3_X", "COMPASS_OFS3_Y", "COMPASS_OFS3_Z")),
+        ):
+            if p.get(use_k, 0) >= 1 and all(k in p for k in ofs_ks):
+                vals = [p[k] for k in ofs_ks]
+                if max(abs(v) for v in vals) > 600.0:
+                    bad_ofs.append(f"Compass{idx_c}=({vals[0]:.0f},{vals[1]:.0f},{vals[2]:.0f})")
+        check(
+            not bad_ofs, "COMPASS",
+            "Active compass hard-iron offsets within ±600",
+            f"Excessive compass offsets ({', '.join(bad_ofs)}; >±600) -> severe toilet-bowl/flyaway risk in GPS/Loiter! Recalibrate outdoors.",
+            blocker=True,
+        )
+        unused_ext = [i for i in (2, 3) if p.get(f"COMPASS_EXTERN{i}", 0) == 1 and p.get(f"COMPASS_USE{i}", 0) == 0]
+        if unused_ext and p.get("COMPASS_USE", 0) >= 1 and p.get("COMPASS_EXTERNAL", 0) != 1:
+            cautions.append(("COMPASS", f"External compass {unused_ext} detected but disabled while internal compass is primary"))
+        if p.get("COMPASS_ORIENT", 0) != 0 and p.get("COMPASS_USE", 0) >= 1:
+            cautions.append(("COMPASS", f"COMPASS_ORIENT={int(round(p['COMPASS_ORIENT']))} (non-zero rotation): verify GCS heading reads 0 deg when nose points true North"))
+
+    if p.get("PLND_ENABLED", 0) >= 1:
+        cautions.append(("PRECLAND", "PLND_ENABLED=1: disable unless intentionally testing precision landing (can hijack emergency LAND)"))
+
+    # 4. Harmonic Notch Sanity
+    if p.get("INS_HNTCH_ENABLE", 0) >= 1 and p.get("INS_HNTCH_MODE", 0) == 1:
+        href = p.get("INS_HNTCH_REF", 0.0)
+        thh = p.get("MOT_THST_HOVER")
+        check(
+            href > 0.0, "NOTCH",
+            f"Throttle-based harmonic notch REF={href:.3f} (>0)",
+            "INS_HNTCH_MODE=1 (Throttle) but INS_HNTCH_REF=0 -> dynamic notch tracking is disabled!",
+            blocker=True,
+        )
+        if href > 0.0 and thh is not None and abs(href - thh) > 0.05:
+            cautions.append(("NOTCH", f"INS_HNTCH_REF={href:.3f} differs from MOT_THST_HOVER={thh:.3f} by >0.05"))
+
+    # 5. Loiter Feel & Cascade Sanity
+    l_spd, _ = get_compat(p, [("LOIT_SPEED_MS", 1.0), ("LOIT_SPEED", 0.01)])
+    l_ang = p.get("LOIT_ANG_MAX")
+    if l_spd and l_ang and l_spd > 0:
+        dr = (9.81 * math.tan(math.radians(l_ang))) / l_spd
+        if dr > 3.5:
+            cautions.append(("LOITER", f"High Loiter drag ratio ({dr:.2f} > 3.5) -> sluggish feel & bounce-back risk"))
+
+    verdict = "NO-GO" if blockers else ("CAUTION" if cautions else "GO")
+    print(f"\n================ PRE-FLIGHT CHECKLIST: {title} ================")
+    for cat, msg in passes:
+        print(f"  [PASS   ] ({cat:8s}) {msg}")
+    for cat, msg in cautions:
+        print(f"  [CAUTION] ({cat:8s}) {msg}")
+    for cat, msg in blockers:
+        print(f"  [BLOCKER] ({cat:8s}) {msg}")
+    print(f"\n>>> PRE-FLIGHT VERDICT: [{verdict}] (blockers={len(blockers)}, cautions={len(cautions)}, passed={len(passes)}) <<<")
+    return verdict, blockers, cautions, passes
+
+
 def main():
-    ap = argparse.ArgumentParser(description="ArduPilot .param Auditor & Diff Tool")
+    ap = argparse.ArgumentParser(description="ArduPilot .param Auditor, Pre-Flight Checker & Diff Tool")
     ap.add_argument("param_file", help="Path to .param / .parm file")
     ap.add_argument("--diff", help="Optional reference .param file to compare against")
+    ap.add_argument("--preflight", action="store_true", help="Run Go/No-Go pre-flight checklist (exits 2 on NO-GO)")
     args = ap.parse_args()
 
     p = load_param(args.param_file)
@@ -262,6 +400,11 @@ def main():
                 print(f"  {k:26s}: {ref.get(k)} -> {p.get(k)}")
                 n += 1
         print(f"  Total non-calibration diffs: {n}")
+
+    if args.preflight:
+        verdict, _, _, _ = preflight_check(p, args.param_file)
+        if verdict == "NO-GO":
+            sys.exit(2)
 
 
 if __name__ == "__main__":
