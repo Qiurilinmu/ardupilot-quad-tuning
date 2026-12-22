@@ -47,6 +47,11 @@ COPTER_MODES = {
     26: "AUTOROTATE", 27: "AUTO_RTL", 28: "TURTLE",
 }
 
+FRAME_CLASSES = {
+    1: ("QUAD", 4), 2: ("HEXA", 6), 3: ("OCTA", 8),
+    4: ("OCTAQUAD", 8), 5: ("Y6", 6), 7: ("TRI", 3), 12: ("DODECAHEXA", 12),
+}
+
 ERR_SUBSYS = {
     1: "MAIN", 2: "RADIO", 3: "COMPASS", 4: "OPTFLOW", 5: "FAILSAFE_RADIO",
     6: "FAILSAFE_BATT", 7: "FAILSAFE_GPS", 8: "FAILSAFE_GCS", 9: "FAILSAFE_FENCE",
@@ -427,7 +432,10 @@ def diagnose(path, manual_win=None, flight_idx=None):
     # 0. Firmware & Modes & Errors
     fw_msgs = [m["Message"] for m in d["MSG"] if "ArduCopter" in m.get("Message", "") or "Copter" in m.get("Message", "")]
     rep["firmware"] = fw_msgs[0] if fw_msgs else "Unknown"
+    fc_id = int(round(params.get("FRAME_CLASS", 0)))
+    fc_name, fc_exp = FRAME_CLASSES.get(fc_id, ("MULTIROTOR", None))
     motor_chs = detect_motor_channels(params, d["RCOU"])
+    rep["frame"] = {"class_id": fc_id, "name": fc_name, "expected_motors": fc_exp, "detected_motors": len(motor_chs)}
     rep["motor_channels"] = motor_chs
     t0, t1, flights = detect_airborne(d, motor_chs, manual_win, params=params, flight_idx=flight_idx)
     rep["flights"] = [{"flight": idx + 1, "t0": s[0], "t1": s[1], "dur": s[2]} for idx, s in enumerate(flights)]
@@ -507,6 +515,8 @@ def diagnose(path, manual_win=None, flight_idx=None):
             add_finding("SUGGEST", "THROTTLE", f"Hover throttle ThH drifted during flight ({ct_a[0]['ThH']:.3f} -> {ct_a[-1]['ThH']:.3f}, actual ThO_avg={tho_avg:.3f}) -> set MOT_THST_HOVER={tho_avg:.2f}.")
         if thh_avg > 0.65:
             add_finding("WARN", "MOTORS", f"High hover throttle ThH={thh_avg:.2f} (>0.65) -> low thrust headroom for gust/recovery.")
+        elif 0.0 < thh_avg < 0.20:
+            add_finding("INFO", "MOTORS", f"Very low hover throttle ThH={thh_avg:.3f} (<0.20, high thrust-to-weight ratio) -> keep ATC rate gains conservative and set INS_HNTCH_REF accurately.")
 
     bat_a = [r for r in d["BAT"] if r.get("Inst", 0) == 0 and t0 <= r["TimeUS"] * 1e-6 <= t1]
     if bat_a:
@@ -582,23 +592,44 @@ def diagnose(path, manual_win=None, flight_idx=None):
     batch_fft = analyze_batch_fft(d, t_in0, t_in1)
     if batch_fft:
         rep["batch_fft"] = batch_fft
-        # Derive recommended throttle-based harmonic notch frequency from strongest peak
-        best_pk = None
+        # Derive recommended throttle-based harmonic notch fundamental (prefer GYRO fundamental over ACCEL harmonics)
+        gyro_pks = []
+        accel_pks = []
+        all_freqs = []
         for sk, axes in batch_fft.items():
             for ax, info in axes.items():
+                for fr, amp in info["peaks"]:
+                    all_freqs.append(fr)
                 if info["peaks"]:
-                    fr, amp = info["peaks"][0]
-                    if best_pk is None or amp > best_pk[1]:
-                        best_pk = (fr, amp, f"{sk}.{ax}")
-        if best_pk and "throttle" in rep:
+                    fr0, amp0 = info["peaks"][0]
+                    rec = (fr0, amp0, f"{sk}.{ax}")
+                    if sk.startswith("GYRO"):
+                        gyro_pks.append(rec)
+                    else:
+                        accel_pks.append(rec)
+        pool = gyro_pks if gyro_pks else accel_pks
+        if pool and "throttle" in rep:
+            # Prefer a strong fundamental whose 2x or 3x harmonic also appears in the spectrum
+            best_pk = max(pool, key=lambda x: x[1])
+            for cand in sorted(pool, key=lambda x: x[0]):
+                if cand[1] >= best_pk[1] * 0.25 and any(
+                    (1.85 <= f / cand[0] <= 2.15) or (2.85 <= f / cand[0] <= 3.15)
+                    for f in all_freqs if f > cand[0] * 1.5
+                ):
+                    best_pk = cand
+                    break
             fr_rec = round(best_pk[0], 1)
-            bw_rec = round(max(15.0, min(fr_rec * 0.5, 80.0)), 1)
+            has_2x = any(1.85 <= f / fr_rec <= 2.15 for f in all_freqs)
+            has_3x = any(2.85 <= f / fr_rec <= 3.15 for f in all_freqs)
+            hmncs = 7 if has_3x else (3 if has_2x else 1)
+            bw_rec = round(max(15.0, min(fr_rec / 3.0 if fr_rec <= 120.0 else fr_rec * 0.35, 60.0)), 1)
             rep["notch_recommendation"] = {
                 "source": best_pk[2],
                 "peak_hz": fr_rec,
                 "INS_HNTCH_FREQ": fr_rec,
                 "INS_HNTCH_BW": bw_rec,
                 "INS_HNTCH_REF": rep["throttle"]["ThH_avg"],
+                "INS_HNTCH_HMNCS": hmncs,
             }
 
     # 3. External Navigation (VISP/VISV) & GPS & Rangefinder
@@ -666,7 +697,13 @@ def diagnose(path, manual_win=None, flight_idx=None):
             "stat_counts": dict(stats_c),
         }
         if valid_pct < 95.0:
-            add_finding("WARN", "RFND", f"Rangefinder Stat=4 healthy ratio is {valid_pct:.1f}% (<95%) -> check mounting/max-range/surface reflection.")
+            non_valid = len(rf_a) - stats_c.get(4, 0)
+            high_ratio = (stats_c.get(3, 0) / non_valid) if non_valid > 0 else 0.0
+            posz_src = int(round(params.get("EK3_SRC1_POSZ", 1)))
+            if posz_src != 2 and high_ratio >= 0.70:
+                add_finding("INFO", "RFND", f"Rangefinder Stat=4 is {valid_pct:.1f}% mostly due to Stat=3 OutOfRangeHigh (high-altitude flight, EK3_SRC1_POSZ={posz_src}); normal for outdoor flights.")
+            else:
+                add_finding("WARN", "RFND", f"Rangefinder Stat=4 healthy ratio is {valid_pct:.1f}% (<95%) -> check mounting/max-range/surface reflection.")
 
     # 4. EKF3 Innovation & Bias Health
     ek4_a = [r for r in d["XKF4"] if r.get("C", 0) == ek3_prim and t_in0 <= r["TimeUS"] * 1e-6 <= t_in1]
@@ -694,6 +731,10 @@ def diagnose(path, manual_win=None, flight_idx=None):
                 add_finding("CRITICAL", "EKF3", f"XKF4 {nm} exceeded 1.0 (max={max(arr):.2f}, p90={pct(arr,90):.2f}) -> EKF innovation rejection occurred!")
             elif pct(arr, 90) >= 0.5:
                 add_finding("WARN", "EKF3", f"XKF4 {nm} elevated (p90={pct(arr,90):.2f}, max={max(arr):.2f}) -> check sensor delay, noise params, or vibration.")
+        if max(sm) >= 1.0:
+            add_finding("WARN", "EKF3", f"XKF4 SM(mag) hit {max(sm):.2f} (p90={pct(sm,90):.2f}) -> magnetic interference / ground mag anomaly; recalibrate compass outdoors or disable compass yaw indoors.")
+        elif pct(sm, 90) >= 0.6:
+            add_finding("WARN", "EKF3", f"XKF4 SM(mag) elevated (p90={pct(sm,90):.2f}, max={max(sm):.2f}) -> check compass offsets and magnetic interference.")
 
     ek2_a = [r for r in d["XKF2"] if r.get("C", 0) == ek3_prim and t_in0 <= r["TimeUS"] * 1e-6 <= t_in1]
     if ek2_a:
@@ -1004,9 +1045,10 @@ def _extract_key_metrics(rep):
 
 
 def print_report(rep, cmp_rep=None):
-    print(f"================ ARDUPILOT QUAD DIAGNOSTIC: {rep['file']} ================")
+    fr_name = rep.get("frame", {}).get("name", "MULTIROTOR")
+    print(f"================ ARDUPILOT {fr_name} DIAGNOSTIC: {rep['file']} ================")
     print(f"Firmware      : {rep['firmware']}")
-    print(f"Motor Channels: {rep['motor_channels']}")
+    print(f"Frame / Motors: {fr_name} ({len(rep['motor_channels'])} motors: {rep['motor_channels']})")
     if rep["airborne"]:
         ab = rep["airborne"]
         extra = f" [selected from {len(rep.get('flights', []))} flights]" if len(rep.get("flights", [])) > 1 else ""
@@ -1086,7 +1128,7 @@ def print_report(rep, cmp_rep=None):
             print(f"    {k}: " + " | ".join(parts))
         if rep.get("notch_recommendation"):
             nr = rep["notch_recommendation"]
-            print(f"  Notch Rec ({nr['source']}): INS_HNTCH_FREQ={nr['INS_HNTCH_FREQ']}, BW={nr['INS_HNTCH_BW']}, REF={nr['INS_HNTCH_REF']}")
+            print(f"  Notch Rec ({nr['source']}): INS_HNTCH_FREQ={nr['INS_HNTCH_FREQ']}, BW={nr['INS_HNTCH_BW']}, REF={nr['INS_HNTCH_REF']}, HMNCS={nr.get('INS_HNTCH_HMNCS', 3)}")
 
     print("\n=== 3. SENSORS (EXTNAV / GPS / RFND) ===")
     if "extnav" in rep:

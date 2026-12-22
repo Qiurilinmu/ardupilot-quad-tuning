@@ -136,8 +136,11 @@ def audit(p, title):
             else:
                 others.append(f"OUT{ch}={label}({ifn})")
     print("  Motors       : " + (", ".join(motors) if motors else "(NONE!)"))
-    if len(motors) != 4:
-        flag("WARN", "MOTORS", f"Detected {len(motors)} motor outputs ({motors}); expected 4 for quadcopter.")
+    frame_expected = {1: ("Quad", 4), 2: ("Hexa", 6), 3: ("Octa", 8), 4: ("OctaQuad", 8), 5: ("Y6", 6), 7: ("Tri", 3), 12: ("DodecaHexa", 12)}
+    fc = int(round(p.get("FRAME_CLASS", 1)))
+    fc_label, exp_m = frame_expected.get(fc, (f"Class_{fc}", 4))
+    if len(motors) != exp_m:
+        flag("WARN", "MOTORS", f"Detected {len(motors)} motor outputs ({motors}); expected {exp_m} for {fc_label} (FRAME_CLASS={fc}).")
     if others:
         print("  Other Servos : " + ", ".join(others))
     print(f"  Frame / PWM  : CLASS={p.get('FRAME_CLASS')}, TYPE={p.get('FRAME_TYPE')}, MOT_PWM_TYPE={p.get('MOT_PWM_TYPE')}, THST_HOVER={p.get('MOT_THST_HOVER')}, EXPO={p.get('MOT_THST_EXPO')}")

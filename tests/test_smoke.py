@@ -279,6 +279,66 @@ class TestArduPilotQuadTuningSkill(unittest.TestCase):
             self.assertTrue(any("Healthy RangeFinder" in m for m in msgs), f"Missing unused RFND finding: {msgs}")
             self.assertTrue(any("Battery failsafe actions are both disabled" in m for m in msgs), f"Missing battery FS finding: {msgs}")
 
+    def test_hexacopter_gyro_fundamental_harmonics_and_high_alt_rfnd_and_mag(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "hexa.bin")
+            w = BinWriter()
+            w.define("PARM", "QZf", "TimeUS,Name,Value")
+            w.define("MSG", "QZ", "TimeUS,Message")
+            w.define("MODE", "QBB", "TimeUS,Mode,ModeNum")
+            w.define("RCOU", "QHHHHHH", "TimeUS,C1,C2,C3,C4,C5,C6")
+            w.define("CTUN", "Qff", "TimeUS,ThO,ThH")
+            w.define("XKF4", "QBffff", "TimeUS,C,SV,SP,SH,SM")
+            w.define("RFND", "QfB", "TimeUS,Dist,Stat")
+            w.define("ISBH", "QHBBHffQ", "TimeUS,N,type,instance,smp_cnt,smp_rate,mul,sample_us")
+            w.define("ISBD", "QHHaaa", "TimeUS,N,seqno,x,y,z")
+
+            w.write("MSG", 1000, "ArduCopter V4.7.0 (hexa-test)")
+            for k, v in {
+                "FRAME_CLASS": 2.0,
+                "SERVO1_FUNCTION": 33.0, "SERVO2_FUNCTION": 34.0, "SERVO3_FUNCTION": 35.0,
+                "SERVO4_FUNCTION": 36.0, "SERVO5_FUNCTION": 37.0, "SERVO6_FUNCTION": 38.0,
+                "EK3_SRC1_POSZ": 3.0, "EK3_PRIMARY": 0.0,
+            }.items():
+                w.write("PARM", 1000, k, v)
+            w.write("MODE", 1_000_000, 5, 5)
+
+            for step in range(200):
+                t = 10.0 + step * 0.05
+                tus = int(t * 1e6)
+                w.write("RCOU", tus, 1440, 1420, 1430, 1425, 1415, 1435)
+                w.write("CTUN", tus, 0.165, 0.165)
+                w.write("XKF4", tus, 0, 0.02, 0.01, 0.02, 1.05 if step == 100 else 0.1)
+                w.write("RFND", tus, 150.0, 3 if step < 160 else 4)
+
+            # Inject 83 Hz GYRO fundamental and stronger 249 Hz (3x harmonic) on ACCEL Z
+            fs = 1024.0
+            mul = 100.0
+            w.write("ISBH", 15_000_000, 1, 1, 0, 256, fs, mul, 15_000_000)  # N=1, type=1 GYRO, inst=0
+            for seq in range(8):
+                xs = [int(round(mul * 0.8 * math.sin(2 * math.pi * 83.0 * (seq * 32 + k) / fs))) for k in range(32)]
+                zs = [0] * 32
+                w.write("ISBD", 15_000_000 + seq * 1000, 1, seq, xs, zs, zs)
+            w.write("ISBH", 15_100_000, 2, 0, 0, 256, fs, mul, 15_100_000)  # N=2, type=0 ACCEL, inst=0
+            for seq in range(8):
+                zs = [int(round(mul * 2.5 * math.sin(2 * math.pi * 249.0 * (seq * 32 + k) / fs))) for k in range(32)]
+                zeros = [0] * 32
+                w.write("ISBD", 15_100_000 + seq * 1000, 2, seq, zeros, zeros, zs)
+            w.save(p)
+
+            rep = diagnose_bin.diagnose(p)
+            self.assertEqual(rep["frame"]["name"], "HEXA")
+            self.assertEqual(len(rep["motor_channels"]), 6)
+            nr = rep["notch_recommendation"]
+            # Must pick 83 Hz GYRO fundamental (NOT 249 Hz 3x ACCEL harmonic) and recommend HMNCS=7
+            self.assertLess(abs(nr["INS_HNTCH_FREQ"] - 83.0), 6.0, f"Wrong fundamental: {nr}")
+            self.assertEqual(nr["INS_HNTCH_HMNCS"], 7)
+            # RFND Stat=3 high-altitude must be INFO, not WARN; SM>=1.0 must flag WARN; ThH<0.20 must flag INFO
+            rfnd_warns = [f for f in rep["findings"] if f["module"] == "RFND" and f["severity"] == "WARN"]
+            self.assertEqual(len(rfnd_warns), 0, f"Unexpected RFND WARN for high-alt Stat=3: {rfnd_warns}")
+            self.assertTrue(any("SM(mag)" in f["message"] for f in rep["findings"]))
+            self.assertTrue(any("Very low hover throttle" in f["message"] for f in rep["findings"]))
+
     def test_audit_param_46_and_47_schemas(self):
         with tempfile.TemporaryDirectory() as td:
             p47 = os.path.join(td, "v47.param")
