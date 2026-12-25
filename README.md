@@ -1,6 +1,6 @@
 # ArduPilot Multirotor Tuning, Pre-Flight & Diagnostics Skill
 
-[![Version](https://img.shields.io/badge/Version-v1.2.0-brightgreen.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-v1.2.1-brightgreen.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![ArduCopter](https://img.shields.io/badge/ArduCopter-4.3%20--%204.7%2B-orange.svg)](https://ardupilot.org/copter/)
 [![Python](https://img.shields.io/badge/Python-3.8%2B%20(Zero%20Deps)-green.svg)](scripts/diagnose_bin.py)
@@ -75,6 +75,7 @@ python scripts/audit_param.py quad.param --diff reference.param
 
 ### Release History
 
+- **`v1.2.1` (2026-12-25)**: Added CW vs. CCW motor group yaw-torque imbalance detector (Quad/X & Hexa/X) and motor floor-clipping (`MOT_SPIN_MIN`) tracking in `diagnose_bin.py`.
 - **`v1.2.0` (2026-12-22)**: Added `--preflight` Go/No-Go safety checker, GPS-vs-tilt compass flyaway detector, compass hard-iron offset & external compass audit, multi-frame support (`Quad/Hexa/Octa/Y6`), GYRO-fundamental harmonic notch recommendation (`INS_HNTCH_HMNCS`), `XKF4 SM` mag anomaly check, and outdoor high-altitude `RFND` fix.
 - **`v1.1.0` (2026-12-18)**: Added quantitative `METRIC A/B COMPARISON` table in `--compare`, Welch 50%-overlap FFT, multi-flight segmentation (`--flight N`), manual-mode wobble false-positive fix, Roll inner-loop oscillation check, synthetic regression tests (`tests/test_smoke.py`), and GitHub Actions CI.
 - **`v1.0.0` (2026-12-17)**: Initial open-source release with 9-module zero-dependency `.bin` analyzer, `.param` auditor, and indoor/outdoor tuning playbooks.
@@ -182,6 +183,7 @@ python scripts/audit_param.py quad.param --diff reference.param
 
 ### 版本更新记录
 
+- **`v1.2.1` (2026-12-25)**：新增 Quad/X 与 Hexa/X 的 **CW vs CCW 电机组偏航力矩失衡自动检测**（精准揪出机臂扭转/电机座歪斜或桨叶不匹配）与 **电机触底（`MOT_SPIN_MIN`）下限检测**。
 - **`v1.2.0` (2026-12-22)**：新增 `--preflight` 起飞前全面安全预检（Go/No-Go 门禁）、GPS 航迹 vs 倾斜方向防冲机检测、磁罗盘硬铁偏置与外置罗盘检查、多旋翼构型通用支持（四轴/六轴/八轴/Y6）、GYRO 基频优先谐波陷波推荐（自动输出 `INS_HNTCH_HMNCS`）、`XKF4 SM` 磁异常检测与室外高空 `RFND` 假警报修复。
 - **`v1.1.0` (2026-12-18)**：补齐 `--compare` 双日志量化 A/B 指标对比表、Welch 50% 重叠平均 FFT、多架次起降分段（`--flight N`）、修复手动模式晃动误报与 Roll 内环振荡漏检、新增合成日志自动化回归测试与 GitHub Actions CI。
 - **`v1.0.0` (2026-12-17)**：初始开源发布，内置零依赖 9 维 `.bin` 诊断脚本、`.param` 审计工具及室内/室外调参手册。

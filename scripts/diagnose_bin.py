@@ -478,22 +478,52 @@ def diagnose(path, manual_win=None, flight_idx=None):
     if pwm_max <= pwm_min or pwm_min <= 0:
         pwm_min, pwm_max = 1000.0, 2000.0
     sat_thr = pwm_min + 0.90 * (pwm_max - pwm_min)
+    floor_thr = pwm_min + max(0.15, params.get("MOT_SPIN_MIN", 0.15)) * (pwm_max - pwm_min) + 10.0
     mot_stats = {}
     if motor_chs and rcou_a:
         avgs = []
         for c in motor_chs:
             vals = [r[c] for r in rcou_a]
             sat_pct = 100.0 * sum(1 for v in vals if v >= sat_thr) / len(vals)
+            floor_pct = 100.0 * sum(1 for v in vals if v <= floor_thr) / len(vals)
             m_avg = mean(vals)
             avgs.append(m_avg)
-            mot_stats[c] = {"min": min(vals), "avg": round(m_avg, 1), "max": max(vals), "sat_pct": round(sat_pct, 2)}
+            mot_stats[c] = {
+                "min": min(vals), "avg": round(m_avg, 1), "max": max(vals),
+                "sat_pct": round(sat_pct, 2), "floor_pct": round(floor_pct, 2),
+            }
         spread = max(avgs) - min(avgs)
-        rep["motors"] = {"channels": mot_stats, "avg_spread_pwm": round(spread, 1), "sat_thresh_pwm": round(sat_thr, 1)}
+        rep["motors"] = {
+            "channels": mot_stats, "avg_spread_pwm": round(spread, 1),
+            "sat_thresh_pwm": round(sat_thr, 1), "floor_thresh_pwm": round(floor_thr, 1),
+        }
         if spread > 120:
             add_finding("WARN", "MOTORS", f"Large motor PWM spread ({spread:.0f} us across {motor_chs}) -> check CG offset, bent arm, motor/ESC/prop symmetry.")
         max_sat = max(s["sat_pct"] for s in mot_stats.values())
         if max_sat > 1.0:
             add_finding("CRITICAL", "MOTORS", f"Motor saturation detected (up to {max_sat:.1f}% >= {sat_thr:.0f} us) -> underpowered or excessive PID/vibe.")
+        max_floor = max(s["floor_pct"] for s in mot_stats.values())
+        if max_floor > 2.0:
+            add_finding("WARN", "MOTORS", f"Motor floor clipping detected (up to {max_floor:.1f}% <= {floor_thr:.0f} us) -> motor hitting MOT_SPIN_MIN under high T/W or yaw torque imbalance.")
+
+        # CW vs CCW motor group yaw torque imbalance check (standard ArduCopter Quad/X & Hexa/X motor numbering)
+        cw_ccw_groups = {
+            (1, 4): ([2, 3], [0, 1]),          # Quad X: M3,M4 (CW) vs M1,M2 (CCW)
+            (2, 6): ([0, 2, 5], [1, 3, 4]),    # Hexa X: M1,M3,M6 (CW) vs M2,M4,M5 (CCW)
+        }
+        grp = cw_ccw_groups.get((fc_id, len(avgs)))
+        if grp:
+            cw_avg = mean([avgs[i] for i in grp[0]])
+            ccw_avg = mean([avgs[i] for i in grp[1]])
+            yaw_imb = round(cw_avg - ccw_avg, 1)
+            rep["motors"]["cw_avg_pwm"] = round(cw_avg, 1)
+            rep["motors"]["ccw_avg_pwm"] = round(ccw_avg, 1)
+            rep["motors"]["yaw_imbalance_pwm"] = yaw_imb
+            if abs(yaw_imb) >= 35.0:
+                add_finding(
+                    "WARN", "MOTORS",
+                    f"CW vs CCW yaw torque imbalance detected (CW={cw_avg:.1f} vs CCW={ccw_avg:.1f}, diff={yaw_imb:+.1f} us) -> check twisted motor mounts/arms or mismatched CW/CCW props."
+                )
 
     ct_a = [r for r in d["CTUN"] if t_in0 <= r["TimeUS"] * 1e-6 <= t_in1]
     if ct_a:
@@ -1158,9 +1188,11 @@ def print_report(rep, cmp_rep=None):
     print("\n=== 1. POWER / MOTORS / THROTTLE ===")
     if "motors" in rep:
         m = rep["motors"]
-        print(f"  Spread across motors: {m['avg_spread_pwm']:.1f} us")
+        extra_yaw = f" | CW/CCW diff: {m['yaw_imbalance_pwm']:+.1f} us (CW={m['cw_avg_pwm']}, CCW={m['ccw_avg_pwm']})" if "yaw_imbalance_pwm" in m else ""
+        print(f"  Spread across motors: {m['avg_spread_pwm']:.1f} us{extra_yaw}")
         for c, s in m["channels"].items():
-            print(f"  {c}: min={s['min']} avg={s['avg']} max={s['max']} (sat>=1900: {s['sat_pct']}%)")
+            fl_s = f", floor: {s['floor_pct']}%" if s.get("floor_pct", 0) > 0 else ""
+            print(f"  {c}: min={s['min']} avg={s['avg']} max={s['max']} (sat>=1900: {s['sat_pct']}%{fl_s})")
     if "throttle" in rep:
         t = rep["throttle"]
         print(f"  Throttle: ThO_avg={t['ThO_avg']}, ThH_avg={t['ThH_avg']} | MOT_THST_HOVER={t['MOT_THST_HOVER']} | INS_HNTCH_REF={t['INS_HNTCH_REF']}")

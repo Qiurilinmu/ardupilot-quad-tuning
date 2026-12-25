@@ -306,7 +306,8 @@ class TestArduPilotQuadTuningSkill(unittest.TestCase):
             for step in range(200):
                 t = 10.0 + step * 0.05
                 tus = int(t * 1e6)
-                w.write("RCOU", tus, 1440, 1420, 1430, 1425, 1415, 1435)
+                # Inject CW (C1,C3,C6) ~1455 vs CCW (C2,C4,C5) ~1400 (+55 us yaw torque imbalance)
+                w.write("RCOU", tus, 1465, 1395, 1450, 1405, 1400, 1450)
                 w.write("CTUN", tus, 0.165, 0.165)
                 w.write("XKF4", tus, 0, 0.02, 0.01, 0.02, 1.05 if step == 100 else 0.1)
                 w.write("RFND", tus, 150.0, 3 if step < 160 else 4)
@@ -338,6 +339,8 @@ class TestArduPilotQuadTuningSkill(unittest.TestCase):
             self.assertEqual(len(rfnd_warns), 0, f"Unexpected RFND WARN for high-alt Stat=3: {rfnd_warns}")
             self.assertTrue(any("SM(mag)" in f["message"] for f in rep["findings"]))
             self.assertTrue(any("Very low hover throttle" in f["message"] for f in rep["findings"]))
+            self.assertGreaterEqual(rep["motors"]["yaw_imbalance_pwm"], 45.0)
+            self.assertTrue(any("CW vs CCW yaw torque imbalance" in f["message"] for f in rep["findings"]))
 
     def test_compass_heading_mismatch_flyaway_and_offset_detection(self):
         with tempfile.TemporaryDirectory() as td:

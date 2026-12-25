@@ -5,6 +5,12 @@ All notable changes to `ardupilot-quad-tuning` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-12-25
+
+### Added
+- **CW vs. CCW Yaw Torque Imbalance Detector (`scripts/diagnose_bin.py`)**: Automatically compares clockwise vs. counter-clockwise motor groups on Quad/X and Hexa/X frames and flags systemic yaw torque imbalances (`|CW - CCW| >= 35 us`) caused by twisted motor mounts/arms or mismatched props.
+- **Motor Floor Clipping Detection (`scripts/diagnose_bin.py`)**: Tracks per-motor `floor_pct` near `MOT_SPIN_MIN` alongside upper saturation to catch loss of downward control authority on high thrust-to-weight airframes.
+
 ## [1.2.0] - 2026-12-22
 
 ### Added
